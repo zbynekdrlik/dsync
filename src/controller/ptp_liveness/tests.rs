@@ -919,3 +919,65 @@ fn the_rejoin_names_the_trusted_grandmaster_silent_when_only_a_foreign_one_sends
     );
     assert_eq!(*seen.lock().expect("log"), vec![TrustedPtp::Silent]);
 }
+
+/// dsync#226: strih-pp's two legs (`enp5s0f1` 10.77.8.0/23, `enp5s0f1.70` 10.77.7.0/24).
+fn strih_pp_prefix(ip: Ipv4Addr) -> Option<u8> {
+    match ip.octets() {
+        [10, 77, 8, _] | [10, 77, 9, _] => Some(23),
+        [10, 77, 7, _] => Some(24),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_grandmaster_off_the_pinned_nics_subnet_is_published_and_a_rejoin_on_its_leg_clears_it_226() {
+    let leader = Ipv4Addr::new(10, 77, 7, 200);
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin().times(1).returning(|_| {
+        Ok(RejoinOutcome {
+            iface: "enp5s0f1.70".to_string(),
+            ip: Ipv4Addr::new(10, 77, 7, 202),
+            changed: true,
+            pinned_name: Some("enp5s0f1.70".to_string()),
+        })
+    });
+    let (mut c, st) = controller(net);
+    c.ptp_liveness.prefix_lookup = Some(strih_pp_prefix);
+    c.set_ptp_interface(
+        Some("enp5s0f1".to_string()),
+        "enp5s0f1",
+        Ipv4Addr::new(10, 77, 8, 202),
+    );
+    let t0 = Instant::now();
+    // No grandmaster heard yet: nothing to judge.
+    c.check_gm_subnet(t0);
+    assert_eq!(st.read().expect("status").gm_on_pinned_subnet, None);
+
+    c.current_sync_source_ip = Some(leader);
+    c.check_gm_subnet(t0);
+    assert_eq!(st.read().expect("status").gm_on_pinned_subnet, Some(false));
+    assert!(
+        c.ptp_liveness.gm_subnet.observe(t0, Some(false)).is_none(),
+        "warned once"
+    );
+
+    // The re-join lands on the leader's leg: on the subnet.
+    let epoch_s = 0;
+    let outcome = c
+        .network
+        .rejoin(crate::traits::TrustedPtp::Silent)
+        .expect("rejoin");
+    c.note_rejoined(&outcome, epoch_s);
+    c.check_gm_subnet(t0);
+    assert_eq!(st.read().expect("status").gm_on_pinned_subnet, Some(true));
+}
+
+#[test]
+fn an_unpinned_node_publishes_no_subnet_verdict_226() {
+    let (mut c, st) = controller(MockPtpNetwork::new());
+    c.ptp_liveness.prefix_lookup = Some(strih_pp_prefix);
+    c.set_ptp_interface(None, "enp5s0f1", Ipv4Addr::new(10, 77, 8, 202));
+    c.current_sync_source_ip = Some(Ipv4Addr::new(10, 77, 7, 200));
+    c.check_gm_subnet(Instant::now());
+    assert_eq!(st.read().expect("status").gm_on_pinned_subnet, None);
+}

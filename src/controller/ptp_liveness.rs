@@ -61,6 +61,14 @@ pub(super) struct PtpLiveness {
     /// by every failed re-join, cleared by a successful one or an allowed packet. The schedule
     /// stays the unpinned #112 backoff.
     pub(super) not_open: Option<String>,
+    /// dsync#226: the joined address and its prefix (looked up once per join); `None` until
+    /// joined, or when the OS did not list the address.
+    pub(super) joined_subnet: Option<crate::net::JoinedSubnet>,
+    /// dsync#226: how the joined address's prefix is looked up; `None` = the OS
+    /// (`net::ipv4_prefix_of`). A test sets its own.
+    pub(super) prefix_lookup: Option<fn(Ipv4Addr) -> Option<u8>>,
+    /// dsync#226: the WARN edge / minute repeat / INFO clear of an off-subnet grandmaster.
+    pub(super) gm_subnet: crate::net::GmSubnetGuard,
 }
 
 /// dsync#206: the clock alarm's reason while the receive path has not opened since the start.
@@ -298,6 +306,7 @@ where
         self.ptp_liveness.rejoin.record(epoch_s, Ok(outcome));
         self.ptp_liveness.joined_ip = Some(outcome.ip);
         self.ptp_liveness.joined_name = outcome.pinned_name.clone();
+        self.note_joined_subnet(outcome.ip);
         if let Ok(mut status) = self.status_shared.write() {
             status.ptp_interface = Some(outcome.iface.clone());
             status.ptp_interface_ip = Some(outcome.ip.to_string());
@@ -370,12 +379,61 @@ where
         }
     }
 
+    /// dsync#226: look up the prefix of the address PTP just joined on.
+    fn note_joined_subnet(&mut self, ip: Ipv4Addr) {
+        let lookup = self
+            .ptp_liveness
+            .prefix_lookup
+            .unwrap_or(crate::net::ipv4_prefix_of);
+        self.ptp_liveness.joined_subnet =
+            lookup(ip).map(|prefix| crate::net::JoinedSubnet { ip, prefix });
+    }
+
+    /// dsync#226 — every loop iteration: is the grandmaster on the pinned NIC's subnet?
+    /// Published as `/status.gm_on_pinned_subnet`; a WARN on the edge to "no" and every
+    /// minute while it holds, an INFO when it ends.
+    pub(super) fn check_gm_subnet(&mut self, now: Instant) {
+        let value = crate::net::gm_on_pinned_subnet(
+            self.ptp_liveness.pinned.is_some(),
+            self.ptp_liveness.joined_subnet,
+            self.current_sync_source_ip,
+        );
+        match self.ptp_liveness.gm_subnet.observe(now, value) {
+            Some(crate::net::GmSubnetEvent::Off { repeat }) => {
+                if let (Some(joined), Some(gm)) =
+                    (self.ptp_liveness.joined_subnet, self.current_sync_source_ip)
+                {
+                    let iface = self
+                        .ptp_liveness
+                        .joined_name
+                        .clone()
+                        .or_else(|| self.ptp_liveness.pinned.clone())
+                        .unwrap_or_default();
+                    let text = crate::net::describe_gm_off_subnet(&iface, joined, gm);
+                    if repeat == 0 {
+                        warn!("{}", text);
+                    } else {
+                        warn!("{} (still, {} min)", text, repeat);
+                    }
+                }
+            }
+            Some(crate::net::GmSubnetEvent::Cleared) => {
+                info!("[NET] the PTP grandmaster is on the pinned interface's subnet again (or the check no longer applies)");
+            }
+            None => {}
+        }
+        if let Ok(mut status) = self.status_shared.write() {
+            status.gm_on_pinned_subnet = value;
+        }
+    }
+
     /// dsync#131 — the startup join (`main`): the pin (or `None`) and where PTP joined.
     /// Published at once in `/status`; each successful re-join updates the joined interface.
     /// dsync#212: the pin may be a canonical list (`a,b`), published as `interfaces_configured`.
     pub fn set_ptp_interface(&mut self, configured: Option<String>, iface: &str, ip: Ipv4Addr) {
         self.ptp_liveness.pinned = configured.clone();
         self.ptp_liveness.joined_ip = Some(ip);
+        self.note_joined_subnet(ip);
         if let Ok(mut status) = self.status_shared.write() {
             status.interfaces_configured = configured.as_deref().map(|spec| {
                 crate::net::interface_names(spec)
@@ -402,6 +460,7 @@ where
     pub fn note_ptp_not_open(&mut self, why: &str) {
         self.ptp_liveness.not_open = Some(not_open_reason(why));
         self.ptp_liveness.joined_ip = None;
+        self.ptp_liveness.joined_subnet = None;
         self.ptp_liveness.joined_name = None;
         if let Ok(mut status) = self.status_shared.write() {
             status.ptp_interface = None;
