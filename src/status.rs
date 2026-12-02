@@ -566,6 +566,13 @@ pub struct SyncStatus {
     #[serde(default)]
     pub ptp_interface_name: Option<String>,
 
+    /// dsync#226: is the grandmaster (`gm_source_ip`) inside the subnet of the pinned NIC PTP
+    /// is joined on (`ptp_interface_ip` and its prefix)? `false` = the NIC is the wrong leg
+    /// (strih-pp 28.11.2026: pinned to the LAN leg, PTP only by flooding, a re-join every
+    /// ~271 s). `null` when not pinned, before a grandmaster is heard, and in a pre-1.35.22 blob.
+    #[serde(default)]
+    pub gm_on_pinned_subnet: Option<bool>,
+
     /// dsync#116: where the running configuration came from — `loaded_from` = `"file"`
     /// (`config.json`), `"last-good"` (it did not load; the copy of the last good load runs) or
     /// `"defaults"` (neither loaded) — and why `config.json` was not used. Anything but `"file"`
@@ -787,6 +794,7 @@ impl Default for SyncStatus {
             ptp_interface_configured: None,
             interfaces_configured: None,
             ptp_interface_name: None,
+            gm_on_pinned_subnet: None,
             ptp_interface: None,
             ptp_interface_ip: None,
             config_state: None,

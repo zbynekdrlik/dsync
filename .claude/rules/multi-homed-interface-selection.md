@@ -197,3 +197,22 @@ fixed-PTP-port bind to any pcap/socket join path.**
   NOT "still broken", it is the DVS side not having retried yet. If `ptp.exe` has not re-bound within
   ~1 min, restart the virtual soundcard (DVS) (it briefly drops the ASIO device stream OBS reads `mbc`
   from — do it off-air and verify OBS audio resumes), THEN re-read the endpoints.
+
+## The grandmaster off the pinned NIC's subnet (#226, v1.35.22)
+
+strih-pp (28.11.2026, dstack #487) was pinned by its unit's `--interface enp5s0f1` to the untagged
+LAN leg (10.77.8.202/23). The leader 10.77.7.200 lives on VLAN 70 (`enp5s0f1.70`). The group reached
+the LAN leg only by switch flooding, and IGMP snooping without a querier on that VLAN dropped it
+260 s after each report, so there was a re-join every ~271 s for days. A pin does what it says;
+nothing checked that it named the right leg.
+- `net::gm_subnet`: `on_subnet` and the `GmSubnetGuard` are pure. `ipv4_prefix_of` reads the
+  joined address's prefix through `if_addrs`, which uses `getifaddrs` on Linux and
+  `GetAdaptersAddresses` on Windows. The prefix is looked up once per join (`note_joined_subnet`
+  in `set_ptp_interface` and `note_rejoined`, injectable `prefix_lookup`). The check runs every
+  loop iteration (`check_gm_subnet`).
+- `/status.gm_on_pinned_subnet`: `false` = the wrong leg. It is `null` while unpinned, before a
+  GM is heard, or with an unknown prefix.
+- The log: a WARN on the edge naming the NIC, its address/prefix and the GM, the same WARN
+  `(still, N min)` every minute, and an INFO when it ends.
+- The fix on a box is config. When the pin comes from the unit's `--interface`, change the flag:
+  the CLI wins over `system.interface`, so editing config.json alone changes nothing.
