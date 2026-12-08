@@ -162,6 +162,24 @@ class GmCheck(unittest.TestCase):
         self.assertEqual(w.gm_hold(with_(gm_source_ip="1.2.3.4"), None, 5.0, 500.0), (None, None))
         self.assertEqual(w.gm_hold(None, "10.77.7.104", 5.0, 500.0), (None, None))
 
+    def test_an_expected_clock_id_is_matched_against_the_gm_uuid_not_the_ip(self):
+        # dstack/owner 8.12.2026: one SNV domain, leader clock id 00:1d:c1:08:02:14, whichever
+        # address it is heard from (resolume-pp false-alarmed ~3 h on a fixed .200).
+        s = with_(gm_source_ip="10.77.7.104", gm_uuid=[0, 29, 193, 8, 2, 20])
+        self.assertEqual(w.gm_hold(s, "00:1D:C1:08:02:14", 100.0, 500.0), (None, None))
+        self.assertEqual(w.gm_hold(s, "00:1d:c1:08:02:14", None, 500.0), (None, None))
+
+    def test_another_clock_id_alarms_after_the_hold_naming_both_ids(self):
+        s = with_(gm_source_ip="10.77.7.200", gm_uuid=[0, 29, 193, 8, 9, 9])
+        self.assertEqual(w.gm_hold(s, "00:1d:c1:08:02:14", 1000.0, 1061.0),
+                         (1000.0, "GM 00:1d:c1:08:09:09 (10.77.7.200) != expected "
+                                  "00:1d:c1:08:02:14 for 61 s"))
+
+    def test_no_gm_uuid_is_a_clock_id_mismatch(self):
+        s = with_(gm_source_ip=None, gm_uuid=None)
+        self.assertEqual(w.gm_hold(s, "00:1d:c1:08:02:14", 0.0, 120.0),
+                         (0.0, "GM none (none) != expected 00:1d:c1:08:02:14 for 120 s"))
+
     def test_the_config_is_read_from_a_file(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "watch.json")

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -49,6 +50,8 @@ STATE_PATH = os.path.expanduser("~/.local/state/dsync-watch/last.json")
 AIRULESET = os.path.expanduser("~/devel/airuleset/airuleset.py")
 WATCH_CONFIG = os.path.expanduser("~/.config/dsync/watch.json")
 GM_HOLD_S = 60.0
+# An expected GM written as a PTP clock id (6 hex bytes) is matched against `/status.gm_uuid`.
+_CLOCK_ID = re.compile(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")
 
 
 @dataclass(frozen=True)
@@ -104,7 +107,7 @@ def grade(status: dict | None, latest: str, travel: bool, ssh_up: bool,
 
 
 def load_expected_gm(path: str) -> dict[str, str]:
-    """#188: the per-node expected GM address, `{"expected_gm": {"<node>": "<ip>", ...}}`.
+    """#188: the per-node expected GM, `{"expected_gm": {"<node>": "<ip> or <clock id>", ...}}`.
     Raises OSError when the file cannot be read and ValueError when it is not that shape."""
     with open(path) as f:
         data = json.load(f)
@@ -121,9 +124,20 @@ def gm_hold(status: dict | None, expected: str | None, since: float | None,
     GM or without a readable `/status` is not checked and its timer clears."""
     if expected is None or status is None:
         return None, None
-    actual = status.get("gm_source_ip")
-    if actual == expected:
-        return None, None
+    if _CLOCK_ID.fullmatch(expected):
+        # A clock id (dstack/owner 8.12.2026): the domain's leader whatever address it is heard
+        # from, compared with `/status.gm_uuid` (6 bytes).
+        expected = expected.lower()
+        uuid = status.get("gm_uuid")
+        actual_id = (":".join(f"{b:02x}" for b in uuid)
+                     if isinstance(uuid, list) and len(uuid) == 6 else None)
+        if actual_id == expected:
+            return None, None
+        actual = f"{actual_id or 'none'} ({status.get('gm_source_ip') or 'none'})"
+    else:
+        actual = status.get("gm_source_ip")
+        if actual == expected:
+            return None, None
     since = now if since is None else since
     held = now - since
     if held < GM_HOLD_S:
