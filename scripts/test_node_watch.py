@@ -203,6 +203,18 @@ class GmConfigFile(unittest.TestCase):
         self.assertEqual(cfg.sites["pp"], w.Site("dante-ptp", None))
         self.assertEqual(cfg.nodes, {"resolume-pp": "snv-rig", "linux-pp": "pp"})
 
+    def test_node_addr_overrides_the_roster_address(self):
+        # linux-pp.lan does not resolve on dev1; dsg moved sites (8.12.2026).
+        cfg = self._load(GOOD_CONFIG[:-1] + ', "node_addr": {"linux-pp": "100.64.0.9"}}')
+        roster = w.with_addrs([w.Node("linux-pp", "linux-pp.lan"), w.Node("mbc", "mbc.lan")],
+                              cfg.addrs)
+        self.assertEqual([(n.name, n.addr) for n in roster],
+                         [("linux-pp", "100.64.0.9"), ("mbc", "mbc.lan")])
+        self.assertEqual(self._load(GOOD_CONFIG).addrs, {})
+        self.assertEqual(w.with_addrs([w.Node("a", "b")], None), [w.Node("a", "b")])
+        with self.assertRaises(ValueError):
+            self._load(GOOD_CONFIG[:-1] + ', "node_addr": {"linux-pp": ""}}')
+
     def test_a_missing_file_fails_loud(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(OSError):

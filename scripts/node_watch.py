@@ -37,7 +37,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 REPO = "zbynekdrlik/dsync"
 STATUS_PORT = 8898
@@ -123,11 +123,19 @@ class GmConfig:
     dsg move between sites). URLs live only in the local config."""
     sites: dict
     nodes: dict
+    addrs: dict = None
+
+
+def with_addrs(roster: list, addrs: dict | None) -> list:
+    """The roster with each node's address replaced by the local config's `node_addr` entry
+    (a moved box, a name dev1 cannot resolve), the rest unchanged."""
+    addrs = addrs or {}
+    return [replace(n, addr=addrs[n.name]) if n.name in addrs else n for n in roster]
 
 
 def load_gm_config(path: str) -> GmConfig:
     """`{"sites": {"<site>": {"leader": "<dante name>", "devices_url": "http://..." | null}},
-    "node_site": {"<node>": "<site>"}}`. Raises OSError when the file cannot be read and
+    "node_site": {"<node>": "<site>"}, "node_addr": {"<node>": "<host>"} (optional)}`. Raises OSError when the file cannot be read and
     ValueError when it is not that shape or a node names an unknown site."""
     with open(path) as f:
         data = json.load(f)
@@ -151,7 +159,11 @@ def load_gm_config(path: str) -> GmConfig:
     unknown = sorted(n for n, site in nodes.items() if site not in sites)
     if unknown:
         raise ValueError(f"{path}: node_site names an unknown site for {', '.join(unknown)}")
-    return GmConfig(sites, nodes)
+    addrs = data.get("node_addr", {})
+    if not isinstance(addrs, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and v for k, v in addrs.items()):
+        raise ValueError(f"{path}: node_addr must be an object of non-empty strings")
+    return GmConfig(sites, nodes, addrs)
 
 
 def resolve_sites(cfg: GmConfig, fetch, now: float) -> tuple[dict[str, str], dict[str, str]]:
@@ -440,7 +452,8 @@ def run(dry_run: bool) -> int:
               file=sys.stderr)
     previous = _previous_gm_since(STATE_PATH)
     results = []
-    for node in ROSTER:
+    roster = with_addrs(ROSTER, cfg.addrs if cfg is not None else None)
+    for node in roster:
         status = fetch_status(node.addr)
         ssh_up = ssh_answers(node.addr) if (node.travel and status is None) else True
         graded = grade(status, latest, node.travel, ssh_up, debt)
