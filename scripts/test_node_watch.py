@@ -139,65 +139,37 @@ class CodeDebt(unittest.TestCase):
             self.assertTrue(w.code_debt(repo, "0.9.0", "1.0.1"), "an unknown tag is debt")
 
 
+FOH_ID = "00:1d:c1:08:02:14"
+FOH_UUID = [0, 29, 193, 8, 2, 20]
+
+
 class GmCheck(unittest.TestCase):
-    """#188: a node following a GM other than its expected audio grandmaster alarms once the
-    mismatch has held for GM_HOLD_S (dstack: more than a minute)."""
+    """#188 + owner 8.12.2026: a node whose GM clock id is not its site leader's alarms once the
+    mismatch has held for GM_HOLD_S. PTP compares clock identity, never an address."""
 
-    def test_the_expected_gm_needs_no_alarm_and_clears_the_timer(self):
-        self.assertEqual(w.gm_hold(with_(gm_source_ip="10.77.7.104"), "10.77.7.104", 100.0, 500.0),
-                         (None, None))
+    def test_the_leaders_clock_id_needs_no_alarm_and_clears_the_timer(self):
+        # resolume-pp false-alarmed ~3 h on a fixed 10.77.7.200 while .104 was the real leader.
+        s = with_(gm_source_ip="10.77.7.104", gm_uuid=FOH_UUID)
+        self.assertEqual(w.gm_hold(s, FOH_ID, 100.0, 500.0), (None, None))
+        self.assertEqual(w.gm_hold(s, FOH_ID.upper(), None, 500.0), (None, None))
 
-    def test_a_mismatch_alarms_only_after_it_held_a_minute(self):
-        s = with_(gm_source_ip="10.77.9.230")
-        self.assertEqual(w.gm_hold(s, "10.77.7.104", None, 1000.0), (1000.0, None))
-        self.assertEqual(w.gm_hold(s, "10.77.7.104", 1000.0, 1059.0), (1000.0, None))
-        self.assertEqual(w.gm_hold(s, "10.77.7.104", 1000.0, 1061.0),
-                         (1000.0, "GM 10.77.9.230 != expected 10.77.7.104 for 61 s"))
+    def test_another_clock_alarms_only_after_it_held_a_minute_naming_the_leader(self):
+        s = with_(gm_source_ip="10.77.7.200", gm_uuid=[0, 29, 193, 8, 9, 9])
+        self.assertEqual(w.gm_hold(s, FOH_ID, None, 1000.0), (1000.0, None))
+        self.assertEqual(w.gm_hold(s, FOH_ID, 1000.0, 1059.0), (1000.0, None))
+        self.assertEqual(
+            w.gm_hold(s, FOH_ID, 1000.0, 1061.0, "foh-abl-yamaha-accelerator"),
+            (1000.0, "GM 00:1d:c1:08:09:09 (10.77.7.200) != expected "
+                     "foh-abl-yamaha-accelerator 00:1d:c1:08:02:14 for 61 s"))
 
     def test_no_gm_at_all_is_a_mismatch(self):
-        self.assertEqual(w.gm_hold(with_(gm_source_ip=None), "10.77.7.104", 0.0, 120.0),
-                         (0.0, "GM none != expected 10.77.7.104 for 120 s"))
-
-    def test_a_node_without_an_expected_gm_or_status_is_not_checked(self):
-        self.assertEqual(w.gm_hold(with_(gm_source_ip="1.2.3.4"), None, 5.0, 500.0), (None, None))
-        self.assertEqual(w.gm_hold(None, "10.77.7.104", 5.0, 500.0), (None, None))
-
-    def test_an_expected_clock_id_is_matched_against_the_gm_uuid_not_the_ip(self):
-        # dstack/owner 8.12.2026: one SNV domain, leader clock id 00:1d:c1:08:02:14, whichever
-        # address it is heard from (resolume-pp false-alarmed ~3 h on a fixed .200).
-        s = with_(gm_source_ip="10.77.7.104", gm_uuid=[0, 29, 193, 8, 2, 20])
-        self.assertEqual(w.gm_hold(s, "00:1D:C1:08:02:14", 100.0, 500.0), (None, None))
-        self.assertEqual(w.gm_hold(s, "00:1d:c1:08:02:14", None, 500.0), (None, None))
-
-    def test_another_clock_id_alarms_after_the_hold_naming_both_ids(self):
-        s = with_(gm_source_ip="10.77.7.200", gm_uuid=[0, 29, 193, 8, 9, 9])
-        self.assertEqual(w.gm_hold(s, "00:1d:c1:08:02:14", 1000.0, 1061.0),
-                         (1000.0, "GM 00:1d:c1:08:09:09 (10.77.7.200) != expected "
-                                  "00:1d:c1:08:02:14 for 61 s"))
-
-    def test_no_gm_uuid_is_a_clock_id_mismatch(self):
-        s = with_(gm_source_ip=None, gm_uuid=None)
-        self.assertEqual(w.gm_hold(s, "00:1d:c1:08:02:14", 0.0, 120.0),
+        self.assertEqual(w.gm_hold(with_(gm_source_ip=None, gm_uuid=None), FOH_ID, 0.0, 120.0),
                          (0.0, "GM none (none) != expected 00:1d:c1:08:02:14 for 120 s"))
 
-    def test_the_config_is_read_from_a_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "watch.json")
-            with open(path, "w") as f:
-                f.write('{"expected_gm": {"mbc": "10.77.7.104"}}')
-            self.assertEqual(w.load_expected_gm(path), {"mbc": "10.77.7.104"})
-
-    def test_a_missing_or_malformed_config_fails_loud(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "watch.json")
-            with self.assertRaises(OSError):
-                w.load_expected_gm(path)
-            for bad in ("{", '{"expected_gm": ["mbc"]}', '{"expected_gm": {"mbc": 7}}', "{}"):
-                with self.subTest(bad=bad):
-                    with open(path, "w") as f:
-                        f.write(bad)
-                    with self.assertRaises(ValueError):
-                        w.load_expected_gm(path)
+    def test_a_node_without_an_expected_gm_or_status_is_not_checked(self):
+        self.assertEqual(w.gm_hold(with_(gm_uuid=[1, 2, 3, 4, 5, 6]), None, 5.0, 500.0),
+                         (None, None))
+        self.assertEqual(w.gm_hold(None, FOH_ID, 5.0, 500.0), (None, None))
 
     def test_the_gm_alarm_joins_the_grade(self):
         self.assertEqual(w.with_gm_reason(("OK", []), "GM x != expected y for 61 s"),
@@ -205,6 +177,82 @@ class GmCheck(unittest.TestCase):
         self.assertEqual(w.with_gm_reason(("ALARM", ["not locked"]), "GM x"),
                          ("ALARM", ["not locked", "GM x"]))
         self.assertEqual(w.with_gm_reason(("SKIP", ["away"]), None), ("SKIP", ["away"]))
+
+
+GOOD_CONFIG = ('{"devices_url": "http://dc.example:1/api/devices",'
+               ' "site_leader": {"snv-rig": "foh-abl-yamaha-accelerator", "pp": "dante-ptp"},'
+               ' "node_site": {"resolume-pp": "snv-rig", "linux-pp": "pp"}}')
+
+
+class GmConfigFile(unittest.TestCase):
+    """The config names leaders by Dante device name and maps each node to a site (owner
+    8.12.2026: no IPs, no fixed clock ids; resolume-pp and dsg move between sites)."""
+
+    def _load(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "watch.json")
+            with open(path, "w") as f:
+                f.write(text)
+            return w.load_gm_config(path)
+
+    def test_a_good_config_loads(self):
+        cfg = self._load(GOOD_CONFIG)
+        self.assertEqual(cfg.devices_url, "http://dc.example:1/api/devices")
+        self.assertEqual(cfg.sites["snv-rig"], "foh-abl-yamaha-accelerator")
+        self.assertEqual(cfg.nodes, {"resolume-pp": "snv-rig", "linux-pp": "pp"})
+
+    def test_a_missing_file_fails_loud(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(OSError):
+                w.load_gm_config(os.path.join(d, "watch.json"))
+
+    def test_a_malformed_config_fails_loud(self):
+        bad = [
+            "{", "[]", "{}",
+            '{"devices_url": "ftp://x", "site_leader": {}, "node_site": {}}',
+            '{"devices_url": "http://x", "site_leader": {"a": 7}, "node_site": {}}',
+            '{"devices_url": "http://x", "site_leader": {"a": "n"}, "node_site": {"m": "b"}}',
+            '{"expected_gm": {"mbc": "10.77.7.104"}}',
+        ]
+        for text in bad:
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    self._load(text)
+
+
+def device(name, cid=FOH_ID, read_at=1000.0):
+    return {"name": name, "clock": {"id": cid, "leader": True}, "read_at": read_at}
+
+
+class ResolveLeaders(unittest.TestCase):
+    """dcontroller /api/devices: name -> .clock.id, fresh by .read_at (dstack 8.12.2026)."""
+
+    def test_a_fresh_named_device_resolves_to_its_clock_id(self):
+        body = {"devices": [device("foh-abl-yamaha-accelerator", FOH_ID.upper()), device("x")]}
+        self.assertEqual(w.resolve_leaders(body, {"foh-abl-yamaha-accelerator"}, 1100.0),
+                         ({"foh-abl-yamaha-accelerator": FOH_ID}, {}))
+
+    def test_missing_stale_or_idless_devices_are_named_problems(self):
+        body = {"devices": [device("old", read_at=0.0), device("noid", cid=None)]}
+        ids, problems = w.resolve_leaders(body, {"old", "noid", "gone"}, 1000.0)
+        self.assertEqual(ids, {})
+        self.assertIn("stale", problems["old"])
+        self.assertIn("no clock id", problems["noid"])
+        self.assertIn("not in dcontroller", problems["gone"])
+
+    def test_a_body_without_devices_names_every_leader(self):
+        self.assertEqual(w.resolve_leaders({"error": "x"}, {"a"}, 0.0),
+                         ({}, {"a": "dcontroller answered without .devices[]"}))
+
+    def test_each_node_gets_its_sites_leader_or_an_unresolved_reason(self):
+        cfg = w.GmConfig("http://x", {"snv-rig": "foh", "pp": "dante-ptp"},
+                         {"resolume-pp": "snv-rig", "linux-pp": "pp"})
+        ids, problems = {"foh": FOH_ID}, {"dante-ptp": "not in dcontroller's device list"}
+        self.assertEqual(w.expected_for("resolume-pp", cfg, ids, problems), (FOH_ID, "foh", None))
+        self.assertEqual(w.expected_for("linux-pp", cfg, ids, problems),
+                         (None, "dante-ptp",
+                          "GM leader dante-ptp (pp) unresolved: not in dcontroller's device list"))
+        self.assertEqual(w.expected_for("alex-nb", cfg, ids, problems), (None, None, None))
 
 
 class Dedup(unittest.TestCase):
