@@ -109,34 +109,67 @@ def grade(status: dict | None, latest: str, travel: bool, ssh_up: bool,
 
 
 @dataclass(frozen=True)
+class Site:
+    """One site's leader by Dante device name, and that site's dcontroller /api/devices URL
+    (None until it is reachable from dev1; each site runs its own dcontroller)."""
+    leader: str
+    devices_url: str | None
+
+
+@dataclass(frozen=True)
 class GmConfig:
     """The GM watch config (owner 8.12.2026: no IPs, no fixed ids). `sites` names each site's
-    leader by its Dante device name, `nodes` maps a node to the site it sits in today (resolume-pp
-    and dsg move between sites), `devices_url` is dcontroller's /api/devices (local only)."""
-    devices_url: str
+    leader and its dcontroller; `nodes` maps a node to the site it sits in today (resolume-pp and
+    dsg move between sites). URLs live only in the local config."""
     sites: dict
     nodes: dict
 
 
 def load_gm_config(path: str) -> GmConfig:
-    """`{"devices_url": "...", "site_leader": {"<site>": "<dante name>"}, "node_site":
-    {"<node>": "<site>"}}`. Raises OSError when the file cannot be read and ValueError when it is
-    not that shape or a node names an unknown site."""
+    """`{"sites": {"<site>": {"leader": "<dante name>", "devices_url": "http://..." | null}},
+    "node_site": {"<node>": "<site>"}}`. Raises OSError when the file cannot be read and
+    ValueError when it is not that shape or a node names an unknown site."""
     with open(path) as f:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: not an object")
-    url, sites, nodes = data.get("devices_url"), data.get("site_leader"), data.get("node_site")
-    if not isinstance(url, str) or not url.startswith("http"):
-        raise ValueError(f"{path}: devices_url must be an http URL")
-    for key, m in (("site_leader", sites), ("node_site", nodes)):
-        if not isinstance(m, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in m.items()):
-            raise ValueError(f"{path}: {key} must be an object of strings")
+    raw, nodes = data.get("sites"), data.get("node_site")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{path}: sites must be a non-empty object")
+    sites = {}
+    for name, site in raw.items():
+        leader = site.get("leader") if isinstance(site, dict) else None
+        url = site.get("devices_url") if isinstance(site, dict) else None
+        if not isinstance(leader, str) or not leader:
+            raise ValueError(f"{path}: site {name} needs a leader name")
+        if url is not None and not (isinstance(url, str) and url.startswith("http")):
+            raise ValueError(f"{path}: site {name} devices_url must be an http URL or null")
+        sites[name] = Site(leader, url)
+    if not isinstance(nodes, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in nodes.items()):
+        raise ValueError(f"{path}: node_site must be an object of strings")
     unknown = sorted(n for n, site in nodes.items() if site not in sites)
     if unknown:
         raise ValueError(f"{path}: node_site names an unknown site for {', '.join(unknown)}")
-    return GmConfig(url, sites, nodes)
+    return GmConfig(sites, nodes)
+
+
+def resolve_sites(cfg: GmConfig, fetch, now: float) -> tuple[dict[str, str], dict[str, str]]:
+    """(leader name -> clock id, leader name -> why unresolved) over every site, each read from
+    its own dcontroller through `fetch(url)`."""
+    ids: dict[str, str] = {}
+    problems: dict[str, str] = {}
+    for name, site in cfg.sites.items():
+        if site.devices_url is None:
+            problems[site.leader] = f"no dcontroller URL for site {name} yet"
+            continue
+        try:
+            found, missing = resolve_leaders(fetch(site.devices_url), {site.leader}, now)
+        except (OSError, ValueError) as exc:
+            found, missing = {}, {site.leader: f"dcontroller of site {name} unreadable: {exc}"}
+        ids.update(found)
+        problems.update(missing)
+    return ids, problems
 
 
 def resolve_leaders(devices: object, names: set[str], now: float,
@@ -172,7 +205,7 @@ def expected_for(node: str, cfg: GmConfig, ids: dict[str, str],
     site = cfg.nodes.get(node)
     if site is None:
         return None, None, None
-    name = cfg.sites[site]
+    name = cfg.sites[site].leader
     if name in ids:
         return ids[name], name, None
     return None, name, f"GM leader {name} ({site}) unresolved: {problems.get(name, 'unknown')}"
@@ -402,11 +435,7 @@ def run(dry_run: bool) -> int:
         config_error = f"GM watch config unreadable: {exc}"
         print(config_error, file=sys.stderr)
     if cfg is not None:
-        names = set(cfg.sites.values())
-        try:
-            ids, problems = resolve_leaders(fetch_devices(cfg.devices_url), names, now)
-        except (OSError, ValueError) as exc:
-            problems = {n: f"dcontroller unreadable: {exc}" for n in names}
+        ids, problems = resolve_sites(cfg, fetch_devices, now)
         print(f"GM leaders resolved: {ids or '{}'}; unresolved: {problems or '{}'}",
               file=sys.stderr)
     previous = _previous_gm_since(STATE_PATH)

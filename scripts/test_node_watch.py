@@ -179,8 +179,9 @@ class GmCheck(unittest.TestCase):
         self.assertEqual(w.with_gm_reason(("SKIP", ["away"]), None), ("SKIP", ["away"]))
 
 
-GOOD_CONFIG = ('{"devices_url": "http://dc.example:1/api/devices",'
-               ' "site_leader": {"snv-rig": "foh-abl-yamaha-accelerator", "pp": "dante-ptp"},'
+GOOD_CONFIG = ('{"sites": {"snv-rig": {"leader": "foh-abl-yamaha-accelerator",'
+               ' "devices_url": "http://dc.example:1/api/devices"},'
+               ' "pp": {"leader": "dante-ptp", "devices_url": null}},'
                ' "node_site": {"resolume-pp": "snv-rig", "linux-pp": "pp"}}')
 
 
@@ -197,8 +198,9 @@ class GmConfigFile(unittest.TestCase):
 
     def test_a_good_config_loads(self):
         cfg = self._load(GOOD_CONFIG)
-        self.assertEqual(cfg.devices_url, "http://dc.example:1/api/devices")
-        self.assertEqual(cfg.sites["snv-rig"], "foh-abl-yamaha-accelerator")
+        self.assertEqual(cfg.sites["snv-rig"],
+                         w.Site("foh-abl-yamaha-accelerator", "http://dc.example:1/api/devices"))
+        self.assertEqual(cfg.sites["pp"], w.Site("dante-ptp", None))
         self.assertEqual(cfg.nodes, {"resolume-pp": "snv-rig", "linux-pp": "pp"})
 
     def test_a_missing_file_fails_loud(self):
@@ -209,9 +211,11 @@ class GmConfigFile(unittest.TestCase):
     def test_a_malformed_config_fails_loud(self):
         bad = [
             "{", "[]", "{}",
-            '{"devices_url": "ftp://x", "site_leader": {}, "node_site": {}}',
-            '{"devices_url": "http://x", "site_leader": {"a": 7}, "node_site": {}}',
-            '{"devices_url": "http://x", "site_leader": {"a": "n"}, "node_site": {"m": "b"}}',
+            '{"sites": {}, "node_site": {}}',
+            '{"sites": {"a": {"leader": "n", "devices_url": "ftp://x"}}, "node_site": {}}',
+            '{"sites": {"a": {"leader": 7, "devices_url": null}}, "node_site": {}}',
+            '{"sites": {"a": {"leader": "n", "devices_url": null}}, "node_site": {"m": "b"}}',
+            '{"devices_url": "http://x", "site_leader": {"a": "n"}, "node_site": {}}',
             '{"expected_gm": {"mbc": "10.77.7.104"}}',
         ]
         for text in bad:
@@ -245,7 +249,7 @@ class ResolveLeaders(unittest.TestCase):
                          ({}, {"a": "dcontroller answered without .devices[]"}))
 
     def test_each_node_gets_its_sites_leader_or_an_unresolved_reason(self):
-        cfg = w.GmConfig("http://x", {"snv-rig": "foh", "pp": "dante-ptp"},
+        cfg = w.GmConfig({"snv-rig": w.Site("foh", "http://x"), "pp": w.Site("dante-ptp", None)},
                          {"resolume-pp": "snv-rig", "linux-pp": "pp"})
         ids, problems = {"foh": FOH_ID}, {"dante-ptp": "not in dcontroller's device list"}
         self.assertEqual(w.expected_for("resolume-pp", cfg, ids, problems), (FOH_ID, "foh", None))
@@ -253,6 +257,25 @@ class ResolveLeaders(unittest.TestCase):
                          (None, "dante-ptp",
                           "GM leader dante-ptp (pp) unresolved: not in dcontroller's device list"))
         self.assertEqual(w.expected_for("alex-nb", cfg, ids, problems), (None, None, None))
+
+    def test_each_site_is_read_from_its_own_dcontroller(self):
+        # dstack 8.12.2026: PP runs its own dcontroller, not reachable from dev1 yet.
+        cfg = w.GmConfig({"snv-rig": w.Site("foh", "http://snv"),
+                          "pp": w.Site("dante-ptp", None),
+                          "down": w.Site("other", "http://down")}, {})
+        seen = []
+
+        def fetch(url):
+            seen.append(url)
+            if url == "http://down":
+                raise OSError("refused")
+            return {"devices": [device("foh", read_at=1000.0)]}
+
+        ids, problems = w.resolve_sites(cfg, fetch, 1010.0)
+        self.assertEqual(ids, {"foh": FOH_ID})
+        self.assertEqual(problems["dante-ptp"], "no dcontroller URL for site pp yet")
+        self.assertEqual(problems["other"], "dcontroller of site down unreadable: refused")
+        self.assertEqual(sorted(seen), ["http://down", "http://snv"])
 
 
 class Dedup(unittest.TestCase):
