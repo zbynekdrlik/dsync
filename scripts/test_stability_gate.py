@@ -362,6 +362,25 @@ class GateWorkflowTests(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("::error title=Restore still queued::", out)
 
+    def test_the_job_timeout_covers_the_measure_and_the_whole_restore_wait_223(self):
+        # Run 48858592635 (11.12.2026): the lease was taken during the hour of measuring, the
+        # restore step waited for it and the 90-min JOB timeout killed it 30 min into its 45-min
+        # wait, leaving the candidate on companion for the helper's unannounced timer (#223).
+        import re
+
+        gate = self.text[self.text.index("\n  gate:\n"):]
+        job_min = int(re.search(r"\n    timeout-minutes: (\d+)", gate).group(1))
+        measure_min = int(re.search(r"GATE_SECONDS: '(\d+)'", self.text).group(1)) // 60
+        wait_min = int(re.search(r"RESTORE_WAIT_MIN: '(\d+)'", gate).group(1))
+        step_min = int(re.search(
+            r"- name: Restore previous dsync\n(?:        .*\n)*?        timeout-minutes: (\d+)",
+            gate).group(1))
+        # The step's own bound outlasts its wait, and the job outlasts measure + that bound +
+        # 10 min of setup, so the step's own red verdict is what ends a long lease.
+        self.assertGreater(step_min, wait_min)
+        self.assertGreaterEqual(job_min, measure_min + step_min + 10,
+                                (job_min, measure_min, step_min))
+
     def test_never_on_pull_request(self):
         self.assertNotRegex(self.text, r"(?m)^\s*pull_request(_target)?\s*:")
 
