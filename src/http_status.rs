@@ -19,6 +19,7 @@ use crate::date_step_trigger::{
     DATE_STEP_TAKEN_TIMEOUT,
 };
 use crate::status::SyncStatus;
+use crate::ui_usage::{self, UsageRoute, UsageStore};
 use log::{error, info, warn};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -31,6 +32,9 @@ use std::time::Duration;
 /// dsync#126 — where a `POST /date/step` goes: the sync loop's end of
 /// `crate::date_step_trigger::channel` (`None`: the route answers that no loop takes it).
 pub type DateStepSender = Option<mpsc::Sender<DateStepRequest>>;
+
+/// dsync#228 — where a `POST /ui-usage` is kept (`None`: the usage routes answer 503).
+pub type UsageBook = Option<Arc<UsageStore>>;
 
 /// Hard cap on concurrent in-flight connections. This is a read-only monitoring
 /// endpoint on a trusted LAN, not a public service — the cap exists purely to bound
@@ -49,12 +53,13 @@ pub fn start_http_status_server(
     status: Arc<RwLock<SyncStatus>>,
     port: u16,
     date_step: DateStepSender,
+    usage: UsageBook,
 ) {
     let bind_addr = format!("0.0.0.0:{}", port);
     match TcpListener::bind(&bind_addr) {
         Ok(listener) => {
             info!("[HTTP-Status] Listening on {}", bind_addr);
-            spawn_accept_loop(listener, status, date_step);
+            spawn_accept_loop(listener, status, date_step, usage);
         }
         Err(e) => {
             error!(
@@ -105,6 +110,7 @@ fn spawn_accept_loop(
     listener: TcpListener,
     status: Arc<RwLock<SyncStatus>>,
     date_step: DateStepSender,
+    usage: UsageBook,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
@@ -124,6 +130,7 @@ fn spawn_accept_loop(
 
                     let status = status.clone();
                     let date_step = date_step.clone();
+                    let usage = usage.clone();
                     let counter = in_flight.clone();
                     let spawned = thread::Builder::new()
                         .name("http-status-conn".into())
@@ -131,7 +138,7 @@ fn spawn_accept_loop(
                             // Constructed BEFORE handle_connection so its Drop
                             // releases the slot even if handle_connection panics.
                             let _guard = InFlightGuard { counter };
-                            handle_connection(conn, &status, date_step.as_ref());
+                            handle_connection(conn, &status, date_step.as_ref(), usage.as_deref());
                         });
                     if let Err(e) = spawned {
                         // The thread never started, so no InFlightGuard was ever
@@ -161,10 +168,37 @@ fn handle_connection(
     mut stream: TcpStream,
     status: &Arc<RwLock<SyncStatus>>,
     date_step: Option<&mpsc::Sender<DateStepRequest>>,
+    usage: Option<&UsageStore>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 1024];
     let n = stream.read(&mut buf).unwrap_or(0);
+
+    match ui_usage::route(&buf[..n]) {
+        UsageRoute::None => {}
+        UsageRoute::WrongMethod => {
+            let body =
+                date_step_trigger::refusal_body("use POST /ui-usage or GET /ui-usage/summary");
+            write_response(&mut stream, 405, body.as_bytes());
+            return;
+        }
+        UsageRoute::Record => {
+            let (code, body) = handle_usage_post(&stream, &buf[..n], usage);
+            write_response(&mut stream, code, body.as_bytes());
+            return;
+        }
+        UsageRoute::Summary => {
+            let (code, body) = match usage {
+                Some(store) => (200, store.summary().to_string()),
+                None => (
+                    503,
+                    date_step_trigger::refusal_body("no usage book in this process"),
+                ),
+            };
+            write_response(&mut stream, code, body.as_bytes());
+            return;
+        }
+    }
 
     match date_step_trigger::route(&buf[..n]) {
         Route::Status => {}
@@ -282,10 +316,71 @@ fn handle_date_step(
     }
 }
 
+/// dsync#228 — `POST /ui-usage`: guarded like `POST /date/step` (loopback peer, loopback `Host`,
+/// the `X-Dsync-Usage` header: 403), then the body's control is recorded (`204`; a bad body or id
+/// is `400`; no book `503`).
+fn handle_usage_post(
+    stream: &TcpStream,
+    request: &[u8],
+    usage: Option<&UsageStore>,
+) -> (u16, String) {
+    let peer = stream.peer_addr().ok().map(|a| a.ip());
+    if !peer.is_some_and(date_step_trigger::peer_allowed) {
+        warn!(
+            "[UI-Usage] POST /ui-usage from {:?} refused: loopback only",
+            peer
+        );
+        return (
+            403,
+            date_step_trigger::refusal_body("usage is recorded from loopback only"),
+        );
+    }
+    if !date_step_trigger::has_loopback_host(request) {
+        warn!("[UI-Usage] POST /ui-usage refused: no loopback Host");
+        return (
+            403,
+            date_step_trigger::refusal_body("usage needs a loopback Host"),
+        );
+    }
+    if !date_step_trigger::has_header(request, ui_usage::USAGE_HEADER) {
+        warn!("[UI-Usage] POST /ui-usage refused: no X-Dsync-Usage header");
+        return (
+            403,
+            date_step_trigger::refusal_body("usage needs the X-Dsync-Usage header"),
+        );
+    }
+    let Some(store) = usage else {
+        return (
+            503,
+            date_step_trigger::refusal_body("no usage book in this process"),
+        );
+    };
+    let (control, action) = match ui_usage::parse_post(request) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("[UI-Usage] POST /ui-usage refused: {}", e);
+            return (400, date_step_trigger::refusal_body(&e));
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    match store.record(&control, &action, now) {
+        Ok(()) => (204, String::new()),
+        Err(e) => {
+            warn!("[UI-Usage] POST /ui-usage refused: {}", e);
+            (400, date_step_trigger::refusal_body(&e))
+        }
+    }
+}
+
 fn write_response(stream: &mut TcpStream, code: u16, body: &[u8]) {
     let reason = match code {
         200 => "OK",
         202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
         403 => "Forbidden",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -358,7 +453,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, status, None);
+        spawn_accept_loop(listener, status, None, None);
 
         let mut conn = TcpStream::connect(("127.0.0.1", port)).expect("connect to status endpoint");
         conn.set_read_timeout(Some(Duration::from_secs(5)))
@@ -408,7 +503,7 @@ mod tests {
         // does (it binds 0.0.0.0), but occupying the port on 0.0.0.0 across all
         // interfaces is the scenario we care about proving doesn't panic — reuse the
         // already-bound `blocker` port number against start_http_status_server.
-        start_http_status_server(status, port, None);
+        start_http_status_server(status, port, None, None);
         // No assertion beyond "did not panic" — a bind failure is logged and the
         // function returns normally.
         drop(blocker);
@@ -430,7 +525,7 @@ mod tests {
         let status = Arc::new(RwLock::new(SyncStatus::default()));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, status, None);
+        spawn_accept_loop(listener, status, None, None);
 
         // Hold MAX_CONCURRENT_CONNECTIONS connections open. Each server-side handler
         // thread blocks on its 2s read timeout (we never write anything), so the
@@ -495,7 +590,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, locked_status(), Some(tx));
+        spawn_accept_loop(listener, locked_status(), Some(tx), None);
         port
     }
 
@@ -511,7 +606,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, locked_status(), Some(tx));
+        spawn_accept_loop(listener, locked_status(), Some(tx), None);
         port
     }
 
@@ -558,7 +653,7 @@ mod tests {
         // No loop wired at all: 503 too.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, locked_status(), None);
+        spawn_accept_loop(listener, locked_status(), None, None);
         let (headers, _) = exchange(port, POST_STEP);
         assert!(headers.starts_with("HTTP/1.1 503"), "{headers}");
     }
@@ -648,5 +743,73 @@ mod tests {
         );
         assert!(headers.starts_with("HTTP/1.1 403 Forbidden"), "{headers}");
         assert!(body.contains("loopback Host"), "{body}");
+    }
+
+    /// dsync#228 — a server with a usage book in a temp dir.
+    fn usage_server() -> (u16, Arc<UsageStore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(UsageStore::load(Some(dir.path().join("ui-usage.json"))));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        spawn_accept_loop(listener, locked_status(), None, Some(store.clone()));
+        (port, store, dir)
+    }
+
+    fn usage_post(control: &str, host: &str, header: bool) -> Vec<u8> {
+        let body = format!("{{\"control\":\"{}\",\"action\":\"click\"}}", control);
+        format!(
+            "POST /ui-usage HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            host,
+            if header { "X-Dsync-Usage: 1\r\n" } else { "" },
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_tray_click_posted_on_loopback_shows_in_the_summary_228() {
+        let (port, _store, dir) = usage_server();
+        for _ in 0..2 {
+            let (headers, _) =
+                exchange(port, &usage_post("restart_service", "127.0.0.1:8898", true));
+            assert!(headers.starts_with("HTTP/1.1 204"), "{headers}");
+        }
+        let (headers, body) = exchange(
+            port,
+            b"GET /ui-usage/summary HTTP/1.1\r\nHost: dsg.lan:8898\r\nConnection: close\r\n\r\n",
+        );
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["controls"]["restart_service"]["count"], 2);
+        assert_eq!(v["controls"]["restart_service"]["distinct_days"], 1);
+        assert!(dir.path().join("ui-usage.json").exists());
+    }
+
+    #[test]
+    fn a_usage_post_without_the_header_or_a_loopback_host_or_with_a_bad_id_is_refused_228() {
+        let (port, store, _dir) = usage_server();
+        let (h, b) = exchange(port, &usage_post("quit", "127.0.0.1", false));
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        assert!(b.contains("X-Dsync-Usage"), "{b}");
+        let (h, _) = exchange(port, &usage_post("quit", "evil.example", true));
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        let (h, _) = exchange(port, &usage_post("Not An Id", "localhost", true));
+        assert!(h.starts_with("HTTP/1.1 400"), "{h}");
+        let (h, _) = exchange(
+            port,
+            b"GET /ui-usage HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(h.starts_with("HTTP/1.1 405"), "{h}");
+        assert_eq!(store.summary()["controls"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn the_status_route_is_unchanged_beside_the_usage_routes_228() {
+        let (port, _store, _dir) = usage_server();
+        let (h, body) = exchange(port, b"GET /status HTTP/1.1\r\nConnection: close\r\n\r\n");
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["mode"], "LOCK");
     }
 }

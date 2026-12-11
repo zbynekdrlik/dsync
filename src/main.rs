@@ -429,6 +429,10 @@ fn run_sync_loop(
             status_shared.clone(),
             http_status_config.port,
             Some(date_step_tx),
+            // dsync#228: the tray's per-control usage, kept in the state dir.
+            Some(std::sync::Arc::new(dsync::ui_usage::UsageStore::load(
+                Some(state_dir().ui_usage_path()),
+            ))),
         );
     } else {
         info!("[HTTP-Status] Disabled by config");

@@ -83,6 +83,11 @@ impl StateDir {
         self.path.join("drift.json")
     }
 
+    /// `ui-usage.json` (the tray's per-control usage, dsync#228).
+    pub fn ui_usage_path(&self) -> PathBuf {
+        self.path.join("ui-usage.json")
+    }
+
     /// The Windows service log.
     pub fn log_path(&self) -> PathBuf {
         self.path.join("dsync.log")
