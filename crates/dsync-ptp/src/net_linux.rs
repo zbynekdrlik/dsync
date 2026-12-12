@@ -516,6 +516,7 @@ mod tests {
             .push_back(Ok(("tailscale0".to_string(), TAILSCALE)));
         script.carrying.insert(ETH0, "enx002427159965".to_string());
         let mut net = joined(script);
+        hear_the_grandmaster(&mut net);
 
         let out = net.rejoin(TrustedPtp::Silent).expect("the re-join");
         assert_eq!(
@@ -538,6 +539,9 @@ mod tests {
     fn an_unopened_start_receives_nothing_and_the_first_rejoin_opens_it_206() {
         let mut script = ScriptedSockets::default();
         script.carrying.insert(ETH0, "eth0".to_string());
+        // The resolver still answers the startup interface (dsync#230: an unopened start heard
+        // nothing, so the re-join may ask it).
+        script.interfaces.push_back(Ok(("eth0".to_string(), ETH0)));
         let mut net = UdpPtpNetwork::unopened(script, "eth0".to_string(), ETH0);
         assert_eq!(net.interface(), None, "no sockets yet");
         assert!(net.recv_packet().expect("no error").is_none());
@@ -588,6 +592,7 @@ mod tests {
             .interfaces
             .push_back(Ok(("tailscale0".to_string(), TAILSCALE)));
         let mut net = joined(script);
+        hear_the_grandmaster(&mut net);
         net.rejoin(TrustedPtp::Silent).expect("the fallback join");
         assert_eq!(net.interface(), Some(("tailscale0", TAILSCALE)));
 
@@ -635,6 +640,15 @@ mod tests {
         buf
     }
 
+    /// The grandmaster's time arrives on the current join (dsync#230: only that makes its
+    /// address the home).
+    fn hear_the_grandmaster(net: &mut UdpPtpNetwork<ScriptedSockets>) {
+        let a = addrs(net);
+        let event = a[a.len() - 2];
+        let sync = time_message();
+        assert_eq!(round_trip(net, event, &sync).as_deref(), Some(&sync[..]));
+    }
+
     #[test]
     fn a_stray_datagram_on_a_fallback_join_never_moves_the_home_112() {
         // The NIC is unplugged, the re-join falls back to tailscale0, and something that is not
@@ -646,6 +660,7 @@ mod tests {
             .interfaces
             .push_back(Ok(("tailscale0".to_string(), TAILSCALE)));
         let mut net = joined(script);
+        hear_the_grandmaster(&mut net);
         net.rejoin(TrustedPtp::Silent).expect("the fallback join");
         let a = addrs(&net);
         let event = a[a.len() - 2];
