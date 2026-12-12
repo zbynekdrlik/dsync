@@ -205,6 +205,11 @@ fn headers(request: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Does the request carry header `name` (lowercase)? dsync#228's usage POST needs its own.
+pub fn has_header(request: &[u8], name: &str) -> bool {
+    headers(request).iter().any(|(n, _)| n == name)
+}
+
 /// Does the request carry the [`DATE_STEP_HEADER`] header, or its pre-1.25 name
 /// [`LEGACY_DATE_STEP_HEADER`] (the name case-insensitive)?
 pub fn has_step_header(request: &[u8]) -> bool {

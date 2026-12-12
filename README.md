@@ -154,5 +154,16 @@ The stable fields a monitor reads:
 A healthy node: `mode` is `LOCK` or `NANO`, `is_locked` is true, `|ptp_phase_error_us|` is well
 under 50, `last_ptp_rx_age_s` is at most a few seconds and `clock_alarm.active` is false.
 
+## Tray usage `/ui-usage/summary`
+
+Since 1.35.23 (#228) every tray menu click is counted per control. The tray POSTs it to the
+daemon on loopback (`POST /ui-usage`, guarded like `/date/step`: loopback peer, loopback `Host`,
+an `X-Dsync-Usage` header). The daemon keeps it in `ui-usage.json` in its state dir.
+`GET http://<node>:8898/ui-usage/summary` returns, per control id (`restart_service`,
+`start_stop_service`, `open_log_file`, `view_live_log`, `edit_configuration`,
+`check_for_updates`, `quit`): `count`, `distinct_days` (last 400 days), `first_ts` / `last_ts`
+(epoch s) and `actions`. Set `DSYNC_UI_USAGE=off` for a tray driven by automation, so its clicks
+are not counted.
+
 ## License
 MIT

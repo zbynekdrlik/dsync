@@ -868,3 +868,94 @@ fn clock_hands_coverage_is_a_round_capped_stroke_177() {
     assert_eq!(clock_hands_coverage(24.1, 16.0), 0.0);
     assert_eq!(clock_hands_coverage(10.0, 22.0), 0.0);
 }
+
+#[test]
+fn every_tray_control_id_is_valid_and_distinct_228() {
+    let all = [
+        controls::QUIT,
+        controls::RESTART_SERVICE,
+        controls::START_STOP_SERVICE,
+        controls::OPEN_LOG_FILE,
+        controls::VIEW_LIVE_LOG,
+        controls::EDIT_CONFIGURATION,
+        controls::CHECK_FOR_UPDATES,
+    ];
+    let mut reg = UsageControls::default();
+    for (i, c) in all.iter().enumerate() {
+        reg.register(&format!("item-{}", i), c)
+            .unwrap_or_else(|e| panic!("{}", e));
+    }
+    assert_eq!(reg.len(), all.len());
+    assert_eq!(reg.control_for("item-1"), Some(controls::RESTART_SERVICE));
+    assert_eq!(reg.control_for("separator"), None);
+}
+
+#[test]
+fn a_control_without_a_valid_id_or_registered_twice_is_refused_228() {
+    let mut reg = UsageControls::default();
+    assert!(reg.register("1", "").is_err());
+    assert!(reg.register("1", "Restart Service").is_err());
+    reg.register("1", controls::QUIT).unwrap();
+    assert!(reg.register("1", controls::RESTART_SERVICE).is_err());
+    assert!(reg.register("2", controls::QUIT).is_err());
+    assert_eq!(reg.len(), 1);
+}
+
+#[test]
+fn automation_turns_usage_reporting_off_228() {
+    assert!(usage_enabled(None));
+    assert!(usage_enabled(Some("on")));
+    for off in ["off", "OFF", "0", "false", " off "] {
+        assert!(!usage_enabled(Some(off)), "{off}");
+    }
+}
+
+#[test]
+fn the_usage_request_is_a_guarded_loopback_post_228() {
+    let req = usage_request("quit", SocketAddr::from(([127, 0, 0, 1], 8898)));
+    assert_eq!(
+        crate::ui_usage::route(&req),
+        crate::ui_usage::UsageRoute::Record
+    );
+    assert!(crate::date_step_trigger::has_loopback_host(&req));
+    assert!(crate::date_step_trigger::has_header(
+        &req,
+        crate::ui_usage::USAGE_HEADER
+    ));
+    assert_eq!(
+        crate::ui_usage::parse_post(&req).unwrap(),
+        ("quit".to_string(), "click".to_string())
+    );
+}
+
+#[test]
+fn a_tray_click_reaches_the_daemons_usage_summary_228() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(crate::ui_usage::UsageStore::load(Some(
+        dir.path().join("ui-usage.json"),
+    )));
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    crate::http_status::start_http_status_server(
+        std::sync::Arc::new(std::sync::RwLock::new(crate::status::SyncStatus::default())),
+        addr.port(),
+        None,
+        Some(store.clone()),
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        post_usage(addr, controls::VIEW_LIVE_LOG, Duration::from_secs(2)),
+        Ok(204)
+    );
+    assert_eq!(
+        store.summary()["controls"][controls::VIEW_LIVE_LOG]["count"],
+        1
+    );
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}

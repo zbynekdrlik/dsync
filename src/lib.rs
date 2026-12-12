@@ -34,6 +34,7 @@ pub mod sync_loop;
 pub mod time_server;
 pub mod traits;
 pub mod tray_view;
+pub mod ui_usage;
 
 #[cfg(unix)]
 pub use dsync_ptp::net_linux;

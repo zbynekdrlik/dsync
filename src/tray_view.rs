@@ -515,5 +515,147 @@ pub fn lock_file_path(xdg_runtime_dir: Option<&str>, uid: u32) -> PathBuf {
     }
 }
 
+/// dsync#228 — the tray's clickable controls by stable id (the fleet's UI-usage rule). Each
+/// clickable menu item is registered once under its id, and the event loop records ANY event
+/// through [`UsageControls::control_for`]: no per-control recording code.
+pub mod controls {
+    pub const QUIT: &str = "quit";
+    pub const RESTART_SERVICE: &str = "restart_service";
+    pub const START_STOP_SERVICE: &str = "start_stop_service";
+    pub const OPEN_LOG_FILE: &str = "open_log_file";
+    pub const VIEW_LIVE_LOG: &str = "view_live_log";
+    pub const EDIT_CONFIGURATION: &str = "edit_configuration";
+    pub const CHECK_FOR_UPDATES: &str = "check_for_updates";
+}
+
+/// The menu-item id -> control id map of one tray menu.
+#[derive(Debug, Default)]
+pub struct UsageControls {
+    items: Vec<(String, &'static str)>,
+}
+
+impl UsageControls {
+    /// Register a clickable item. A bad control id, or a menu item or control id registered
+    /// twice, is refused: two items must never count as one control.
+    pub fn register(&mut self, menu_id: &str, control: &'static str) -> Result<(), String> {
+        if !crate::ui_usage::valid_id(control) {
+            return Err(format!("bad control id {:?}", control));
+        }
+        if self
+            .items
+            .iter()
+            .any(|(m, c)| m == menu_id || *c == control)
+        {
+            return Err(format!(
+                "menu item {:?} / control {:?} registered twice",
+                menu_id, control
+            ));
+        }
+        self.items.push((menu_id.to_string(), control));
+        Ok(())
+    }
+
+    /// The control of a menu event, `None` for an unregistered item.
+    pub fn control_for(&self, menu_id: &str) -> Option<&'static str> {
+        self.items
+            .iter()
+            .find(|(m, _)| m == menu_id)
+            .map(|(_, c)| *c)
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Usage reporting is on unless `DSYNC_UI_USAGE` is `off` / `0` / `false` (automation and
+/// test runs set it, so their clicks never count).
+pub fn usage_enabled(env_value: Option<&str>) -> bool {
+    !matches!(
+        env_value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("off" | "0" | "false")
+    )
+}
+
+/// The raw `POST /ui-usage` request for one click on `control`.
+pub fn usage_request(control: &str, addr: SocketAddr) -> Vec<u8> {
+    let body = serde_json::json!({ "control": control, "action": "click" }).to_string();
+    format!(
+        "POST /ui-usage HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Dsync-Usage: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        addr.port(),
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+/// Send one click to the daemon at `addr`, bounded by `timeout` per step. `Ok(code)` is the
+/// HTTP status (204 = recorded), `Err` a transport failure. The caller logs either.
+pub fn post_usage(addr: SocketAddr, control: &str, timeout: Duration) -> Result<u16, String> {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connect: {}", e))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .and_then(|_| stream.set_read_timeout(Some(timeout)))
+        .map_err(|e| format!("timeouts: {}", e))?;
+    stream
+        .write_all(&usage_request(control, addr))
+        .map_err(|e| format!("write: {}", e))?;
+    let mut head = [0u8; 64];
+    let n = stream.read(&mut head).map_err(|e| format!("read: {}", e))?;
+    let text = String::from_utf8_lossy(&head[..n]);
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| format!("no HTTP status in {:?}", text))
+}
+
+/// Record one menu event: a registered item's control is posted to the daemon on its own
+/// thread (a click never waits on the network); an unregistered item is reported. Skipped when
+/// `DSYNC_UI_USAGE` turns reporting off. Returns the sending thread: a caller about to exit (Quit)
+/// joins it, or the click is lost with the process (each step is bounded by 1 s).
+pub fn report_click(
+    usage: &UsageControls,
+    menu_id: &str,
+    addr: SocketAddr,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !usage_enabled(std::env::var("DSYNC_UI_USAGE").ok().as_deref()) {
+        return None;
+    }
+    let Some(control) = usage.control_for(menu_id) else {
+        eprintln!(
+            "dsync-tray: menu item {:?} has no usage id: not recorded",
+            menu_id
+        );
+        return None;
+    };
+    let spawned =
+        std::thread::Builder::new()
+            .name("ui-usage".into())
+            .spawn(
+                move || match post_usage(addr, control, Duration::from_secs(1)) {
+                    Ok(204) => {}
+                    Ok(code) => {
+                        eprintln!("dsync-tray: usage of {} answered HTTP {}", control, code)
+                    }
+                    Err(e) => eprintln!("dsync-tray: usage of {} not sent: {}", control, e),
+                },
+            );
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!(
+                "dsync-tray: usage of {} not sent: no thread: {}",
+                control, e
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

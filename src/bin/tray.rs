@@ -191,6 +191,11 @@ mod linux_app {
             version,
         };
         let quit_id = quit_i.id().clone();
+        // dsync#228: the clickable item under its stable usage id.
+        let mut usage = tray_view::UsageControls::default();
+        if let Err(e) = usage.register(quit_id.as_ref(), tray_view::controls::QUIT) {
+            eprintln!("dsync-tray: {}", e);
+        }
         let menu_events = MenuEvent::receiver();
 
         glib::timeout_add_local(UI_TICK, move || {
@@ -203,7 +208,12 @@ mod linux_app {
                 ui.apply(reading.as_ref());
             }
             while let Ok(event) = menu_events.try_recv() {
+                let sent = tray_view::report_click(&usage, event.id.as_ref(), endpoint);
                 if event.id == quit_id {
+                    // The click is sent before the process ends (bounded by its timeouts).
+                    if let Some(h) = sent {
+                        let _ = h.join();
+                    }
                     eprintln!("dsync-tray: quit");
                     gtk::main_quit();
                     return glib::ControlFlow::Break;
@@ -441,6 +451,27 @@ mod app {
         menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
             .unwrap();
         menu.append(&quit_i).unwrap();
+
+        // dsync#228: every clickable item under its stable usage id (the fleet's UI-usage rule).
+        let mut usage = tray_view::UsageControls::default();
+        for (item, control) in [
+            (&restart_i, tray_view::controls::RESTART_SERVICE),
+            (&start_stop_i, tray_view::controls::START_STOP_SERVICE),
+            (&log_i, tray_view::controls::OPEN_LOG_FILE),
+            (&live_log_i, tray_view::controls::VIEW_LIVE_LOG),
+            (&config_i, tray_view::controls::EDIT_CONFIGURATION),
+            (&upgrade_i, tray_view::controls::CHECK_FOR_UPDATES),
+            (&quit_i, tray_view::controls::QUIT),
+        ] {
+            if let Err(e) = usage.register(item.id().as_ref(), control) {
+                eprintln!("dsync-tray: {}", e);
+            }
+        }
+        let usage_addr = tray_view::status_endpoint_from_config(
+            std::fs::read_to_string(tray_view::config_path())
+                .ok()
+                .as_deref(),
+        );
 
         // Colors (Flat UI / Bootstrap-style)
         // Yellow (acquiring) until the first status arrives.
@@ -725,7 +756,12 @@ mod app {
                 }
                 _ => {
                     if let Ok(event) = menu_channel.try_recv() {
+                        let sent = tray_view::report_click(&usage, event.id.as_ref(), usage_addr);
                         if event.id == quit_i.id() {
+                            // The click is sent before the process ends (bounded by its timeouts).
+                            if let Some(h) = sent {
+                                let _ = h.join();
+                            }
                             // Explicitly drop tray icon to clean up system tray
                             tray_icon.borrow_mut().take();
                             elwt.exit();

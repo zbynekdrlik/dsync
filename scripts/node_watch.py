@@ -30,13 +30,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 REPO = "zbynekdrlik/dsync"
 STATUS_PORT = 8898
@@ -49,6 +50,10 @@ STATE_PATH = os.path.expanduser("~/.local/state/dsync-watch/last.json")
 AIRULESET = os.path.expanduser("~/devel/airuleset/airuleset.py")
 WATCH_CONFIG = os.path.expanduser("~/.config/dsync/watch.json")
 GM_HOLD_S = 60.0
+# A PTP clock id: 6 hex bytes, colon-separated.
+_CLOCK_ID = re.compile(r"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}")
+# dcontroller's device read older than this cannot name the leader.
+DEVICES_MAX_AGE_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -103,32 +108,142 @@ def grade(status: dict | None, latest: str, travel: bool, ssh_up: bool,
     return ("ALARM" if reasons else "OK"), reasons
 
 
-def load_expected_gm(path: str) -> dict[str, str]:
-    """#188: the per-node expected GM address, `{"expected_gm": {"<node>": "<ip>", ...}}`.
-    Raises OSError when the file cannot be read and ValueError when it is not that shape."""
+@dataclass(frozen=True)
+class Site:
+    """One site's leader by Dante device name, and that site's dcontroller /api/devices URL
+    (None until it is reachable from dev1; each site runs its own dcontroller)."""
+    leader: str
+    devices_url: str | None
+
+
+@dataclass(frozen=True)
+class GmConfig:
+    """The GM watch config (owner 8.12.2026: no IPs, no fixed ids). `sites` names each site's
+    leader and its dcontroller; `nodes` maps a node to the site it sits in today (resolume-pp and
+    dsg move between sites). URLs live only in the local config."""
+    sites: dict
+    nodes: dict
+    addrs: dict = None
+
+
+def with_addrs(roster: list, addrs: dict | None) -> list:
+    """The roster with each node's address replaced by the local config's `node_addr` entry
+    (a moved box, a name dev1 cannot resolve), the rest unchanged."""
+    addrs = addrs or {}
+    return [replace(n, addr=addrs[n.name]) if n.name in addrs else n for n in roster]
+
+
+def load_gm_config(path: str) -> GmConfig:
+    """`{"sites": {"<site>": {"leader": "<dante name>", "devices_url": "http://..." | null}},
+    "node_site": {"<node>": "<site>"}, "node_addr": {"<node>": "<host>"} (optional)}`. Raises OSError when the file cannot be read and
+    ValueError when it is not that shape or a node names an unknown site."""
     with open(path) as f:
         data = json.load(f)
-    gms = data.get("expected_gm") if isinstance(data, dict) else None
-    if not isinstance(gms, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in gms.items()):
-        raise ValueError(f"{path}: expected {{\"expected_gm\": {{node: ip}}}}")
-    return gms
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: not an object")
+    raw, nodes = data.get("sites"), data.get("node_site")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{path}: sites must be a non-empty object")
+    sites = {}
+    for name, site in raw.items():
+        leader = site.get("leader") if isinstance(site, dict) else None
+        url = site.get("devices_url") if isinstance(site, dict) else None
+        if not isinstance(leader, str) or not leader:
+            raise ValueError(f"{path}: site {name} needs a leader name")
+        if url is not None and not (isinstance(url, str) and url.startswith("http")):
+            raise ValueError(f"{path}: site {name} devices_url must be an http URL or null")
+        sites[name] = Site(leader, url)
+    if not isinstance(nodes, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in nodes.items()):
+        raise ValueError(f"{path}: node_site must be an object of strings")
+    unknown = sorted(n for n, site in nodes.items() if site not in sites)
+    if unknown:
+        raise ValueError(f"{path}: node_site names an unknown site for {', '.join(unknown)}")
+    addrs = data.get("node_addr", {})
+    if not isinstance(addrs, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and v for k, v in addrs.items()):
+        raise ValueError(f"{path}: node_addr must be an object of non-empty strings")
+    return GmConfig(sites, nodes, addrs)
+
+
+def resolve_sites(cfg: GmConfig, fetch, now: float) -> tuple[dict[str, str], dict[str, str]]:
+    """(leader name -> clock id, leader name -> why unresolved) over every site, each read from
+    its own dcontroller through `fetch(url)`."""
+    ids: dict[str, str] = {}
+    problems: dict[str, str] = {}
+    for name, site in cfg.sites.items():
+        if site.devices_url is None:
+            problems[site.leader] = f"no dcontroller URL for site {name} yet"
+            continue
+        try:
+            found, missing = resolve_leaders(fetch(site.devices_url), {site.leader}, now)
+        except (OSError, ValueError) as exc:
+            found, missing = {}, {site.leader: f"dcontroller of site {name} unreadable: {exc}"}
+        ids.update(found)
+        problems.update(missing)
+    return ids, problems
+
+
+def resolve_leaders(devices: object, names: set[str], now: float,
+                    max_age_s: float = DEVICES_MAX_AGE_S) -> tuple[dict[str, str], dict[str, str]]:
+    """(name -> clock id, name -> why it is unresolved) from dcontroller's /api/devices body
+    (`.devices[]`, `.name`, `.clock.id`, freshness by `.read_at`). Pure."""
+    found: dict[str, str] = {}
+    problems: dict[str, str] = {}
+    rows = devices.get("devices") if isinstance(devices, dict) else None
+    if not isinstance(rows, list):
+        return {}, {n: "dcontroller answered without .devices[]" for n in names}
+    by_name = {d.get("name"): d for d in rows if isinstance(d, dict)}
+    for name in names:
+        d = by_name.get(name)
+        clock = d.get("clock") if isinstance(d, dict) else None
+        cid = clock.get("id") if isinstance(clock, dict) else None
+        read_at = d.get("read_at") if isinstance(d, dict) else None
+        if d is None:
+            problems[name] = "not in dcontroller's device list"
+        elif not isinstance(cid, str) or not _CLOCK_ID.fullmatch(cid):
+            problems[name] = f"no clock id in dcontroller ({cid!r})"
+        elif not isinstance(read_at, (int, float)) or now - read_at > max_age_s:
+            problems[name] = f"dcontroller read is stale (read_at {read_at})"
+        else:
+            found[name] = cid.lower()
+    return found, problems
+
+
+def expected_for(node: str, cfg: GmConfig, ids: dict[str, str],
+                 problems: dict[str, str]) -> tuple[str | None, str | None, str | None]:
+    """(expected clock id, leader name, unresolved reason) for one node; a node outside
+    node_site is not checked."""
+    site = cfg.nodes.get(node)
+    if site is None:
+        return None, None, None
+    name = cfg.sites[site].leader
+    if name in ids:
+        return ids[name], name, None
+    return None, name, f"GM leader {name} ({site}) unresolved: {problems.get(name, 'unknown')}"
 
 
 def gm_hold(status: dict | None, expected: str | None, since: float | None,
-            now: float) -> tuple[float | None, str | None]:
-    """#188: (the new mismatch-start time, the alarm reason or None). A node without an expected
-    GM or without a readable `/status` is not checked and its timer clears."""
+            now: float, leader: str | None = None) -> tuple[float | None, str | None]:
+    """#188: (the new mismatch-start time, the alarm reason or None). `expected` is the leader's
+    clock id, compared with `/status.gm_uuid` (PTP compares clock identity, owner 8.12.2026). A
+    node without an expected GM or without a readable `/status` is not checked and its timer
+    clears."""
     if expected is None or status is None:
         return None, None
-    actual = status.get("gm_source_ip")
-    if actual == expected:
+    expected = expected.lower()
+    uuid = status.get("gm_uuid")
+    actual_id = (":".join(f"{b:02x}" for b in uuid)
+                 if isinstance(uuid, list) and len(uuid) == 6 else None)
+    if actual_id == expected:
         return None, None
     since = now if since is None else since
     held = now - since
     if held < GM_HOLD_S:
         return since, None
-    return since, f"GM {actual or 'none'} != expected {expected} for {held:.0f} s"
+    want = f"{leader} {expected}" if leader else expected
+    return since, (f"GM {actual_id or 'none'} ({status.get('gm_source_ip') or 'none'}) "
+                   f"!= expected {want} for {held:.0f} s")
 
 
 def with_gm_reason(graded: tuple[str, list[str]], reason: str | None) -> tuple[str, list[str]]:
@@ -254,6 +369,12 @@ def fetch_status(addr: str) -> dict | None:
         return None
 
 
+def fetch_devices(url: str) -> object:
+    """dcontroller's /api/devices body (GET, no auth). Raises OSError / ValueError."""
+    with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as resp:
+        return json.loads(resp.read())
+
+
 def ssh_answers(addr: str) -> bool:
     try:
         with socket.create_connection((addr, 22), timeout=SSH_PROBE_TIMEOUT_S):
@@ -319,19 +440,27 @@ def run(dry_run: bool) -> int:
     now = time.time()
     latest = latest_release()
     debt = _code_debt_or_plain
+    cfg, ids, problems, config_error = None, {}, {}, None
     try:
-        expected_gm, config_error = load_expected_gm(WATCH_CONFIG), None
+        cfg = load_gm_config(WATCH_CONFIG)
     except (OSError, ValueError) as exc:
-        expected_gm, config_error = {}, f"expected GM config unreadable: {exc}"
+        config_error = f"GM watch config unreadable: {exc}"
         print(config_error, file=sys.stderr)
+    if cfg is not None:
+        ids, problems = resolve_sites(cfg, fetch_devices, now)
+        print(f"GM leaders resolved: {ids or '{}'}; unresolved: {problems or '{}'}",
+              file=sys.stderr)
     previous = _previous_gm_since(STATE_PATH)
     results = []
-    for node in ROSTER:
+    roster = with_addrs(ROSTER, cfg.addrs if cfg is not None else None)
+    for node in roster:
         status = fetch_status(node.addr)
         ssh_up = ssh_answers(node.addr) if (node.travel and status is None) else True
         graded = grade(status, latest, node.travel, ssh_up, debt)
-        since, gm_reason = gm_hold(status, expected_gm.get(node.name), previous.get(node.name), now)
-        verdict, reasons = with_gm_reason(graded, gm_reason or config_error)
+        want, leader, unresolved = (expected_for(node.name, cfg, ids, problems)
+                                    if cfg is not None else (None, None, None))
+        since, gm_reason = gm_hold(status, want, previous.get(node.name), now, leader)
+        verdict, reasons = with_gm_reason(graded, gm_reason or unresolved or config_error)
         e = status.get("ptp_phase_error_us") if status else None
         print(f"{node.name}: {verdict} e={e} " + "; ".join(reasons))
         results.append({"node": node.name, "addr": node.addr, "verdict": verdict, "reasons": reasons,

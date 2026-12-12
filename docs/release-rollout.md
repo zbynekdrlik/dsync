@@ -45,6 +45,26 @@ addresses, transports and credentials are not in this repository: they are in
    the restart; the first windows are the boot pull. Compare a box with its OWN long-run spread on
    the old build (linux-pp's journal: sd ~12 µs on 1.35.17), never with one earlier point read.
 
+## Box quirks met in a roll (8.12.2026, v1.35.22)
+
+- **A deferred roll stays a live `- [ ]` line on #179** with a re-ask date. On 2.12 the rolls
+  waited for "after the event" in a peer message only, and nobody resumed them for six days.
+- **dsg has no internet, and dstack's "Dante leg: TCP out" rule blocks a LAN pull.** Ask dstack to
+  stage the two Windows binaries in `C:\dsync-stage` (it uses its own UDP path). Re-check sha256
+  on dsg, then roll from there. Never change dstack's rule.
+- **dsg's affinity is not set by dsync.** Re-set `ProcessorAffinity = 1` right after the start;
+  dsync sets RealTime itself (`Windows Realtime Priority enabled.`). Read both again after the
+  10 min.
+- **iemmixer journal needs `sudo -n journalctl`.** The unit is `dantesync`, at
+  `/usr/local/bin/dantesync`.
+- **The direct `win-dsg` / `win-resolume-pp` / `linux-iem-gen3` servers may fail to connect while
+  fleet lists them reachable.** Use `mcp__fleet__Call machine=<name>`. Keep each call short: three
+  `Test-NetConnection`s in one call ran past 60 s, which is my script, not a dead box.
+- **The node watch reads its GM leaders by Dante name** (`~/.config/dsync/watch.json`, local
+  only): `sites` gives each site a leader name and that site's dcontroller `devices_url`,
+  `node_site` gives a box's site today, and `node_addr` overrides a roster address dev1 cannot
+  resolve.
+
 ## Per-release notes for step 4
 
 - **From v1.9.0 (issues #88/#117): the fleet's NTP MASTER goes right after the canary**, before

@@ -124,7 +124,9 @@ jobs:
     name: Gate on companion
     needs: build
     runs-on: [dsync-gate, companion]
-    timeout-minutes: 90
+    # The hour of measuring + the restore step's own 50-min bound + setup (dsync#223, run
+    # 48858592635: at 90 the job timeout killed the restore mid-wait).
+    timeout-minutes: 125
     # One run on the rig at a time; a running gate is never cancelled by a newer push.
     concurrency:
       group: dsync-gate
