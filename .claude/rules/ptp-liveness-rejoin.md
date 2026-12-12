@@ -79,8 +79,9 @@ offset `D` from its own NTP-stepped wall: 29.9.2026, −19.8 ms, every box stepp
   comes back as a new netdev with a new, HIGHER ifindex and often a new name (strih-lx:
   `enx6c1ff766154b` → `enx002427159965`, same 10.77.9.202), so on a box that also has tailscale0,
   wg0, docker0 or bridges (dev1) the resolver answers one of those and every re-join "succeeds"
-  there. So each backend keeps a **home address** — the startup address, then the address of any
-  join that receives a TIME MESSAGE (`ptp::is_time_message`, updated in `recv_packet`) — and a
+  there. So each backend keeps a **home address** — the address of a join that received a TIME MESSAGE
+  (never the startup address by itself, #230: alex-nb started on the Wi-Fi before the Dante NIC's
+  lease and every re-join went back there; no home yet = the resolver / name fallback) (`ptp::is_time_message`, updated in `recv_packet`) — and a
   re-join first joins the interface
   that carries it now (`net::interface_with_ip` on Linux/Winsock; on Npcap `device_with_ip`, after
   the issue-1073 trusted-subnet rule and before the name fallback — the pure order is

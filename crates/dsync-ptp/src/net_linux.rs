@@ -97,10 +97,11 @@ pub struct UdpPtpNetwork<F: PtpSocketFactory = KernelSockets> {
     /// `(name, IPv4)` of the last join that worked, kept through a failed re-join: what a re-join's
     /// `changed` compares with.
     last_join: (String, Ipv4Addr),
-    /// The address the grandmaster's time was last received on (the startup one until a time
-    /// message, `ptp::is_time_message`, arrives on a later join): the interface that carries it is
-    /// where a re-join goes first.
-    home_ip: Ipv4Addr,
+    /// The address the grandmaster's time was last received on (a time message,
+    /// `ptp::is_time_message`): the interface that carries it is where a re-join goes first.
+    /// `None` until one arrives: the startup address is no home (dsync#230, alex-nb: a startup
+    /// on the Wi-Fi, before the Dante NIC had its lease, held every re-join there).
+    home_ip: Option<Ipv4Addr>,
     /// dsync#131: the pinned interface (`system.interface` / `--interface`; #212: one name or
     /// a canonical list `a,b`). When set, a re-join joins only a listed NIC (no home address, no
     /// resolver) and waits for one otherwise.
@@ -120,20 +121,21 @@ impl<F: PtpSocketFactory> UdpPtpNetwork<F> {
             factory,
             joined: Some(joined),
             last_join: (iface, ip),
-            home_ip: ip,
+            home_ip: None,
             pinned: None,
         })
     }
 
     /// dsync#206: the startup's open failed: NO sockets yet (the state a failed re-join
-    /// leaves), `iface` / `ip` the startup choice as the home and the last join. The controller's
+    /// leaves), `iface` / `ip` the startup choice as the last join (no home until the grandmaster is heard,
+    /// dsync#230). The controller's
     /// re-join (#112) opens it on its schedule through the same `open_pair`.
     pub fn unopened(factory: F, iface: String, ip: Ipv4Addr) -> Self {
         UdpPtpNetwork {
             factory,
             joined: None,
             last_join: (iface, ip),
-            home_ip: ip,
+            home_ip: None,
             pinned: None,
         }
     }
@@ -171,7 +173,7 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
         // re-join looks for. Nothing else moves it: the sockets bind INADDR_ANY:319/320, and a
         // stray datagram on a fallback join must not make that join the home.
         if crate::ptp::is_time_message(&buf[..size]) {
-            self.home_ip = joined_ip;
+            self.home_ip = Some(joined_ip);
         }
         Ok(Some((buf[..size].to_vec(), size, ts, source_ip)))
     }
@@ -205,8 +207,11 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
                 let order = net::rejoin_order(&self.last_join.0, trusted);
                 net::choose_pinned(spec, order, |name| factory.lookup_pinned(name)).usable()?
             }
-            None => match self.factory.interface_carrying(self.home_ip) {
-                Some(name) => (name, self.home_ip),
+            None => match self
+                .home_ip
+                .and_then(|home| Some((self.factory.interface_carrying(home)?, home)))
+            {
+                Some(found) => found,
                 None => self.factory.resolve_interface()?,
             },
         };
@@ -660,9 +665,7 @@ mod tests {
         let mut script = ScriptedSockets::default();
         script.carrying.insert(WIFI, "wlan0".to_string());
         script.carrying.insert(DANTE, "eth4".to_string());
-        script
-            .interfaces
-            .push_back(Ok(("eth4".to_string(), DANTE)));
+        script.interfaces.push_back(Ok(("eth4".to_string(), DANTE)));
         let mut net = UdpPtpNetwork::join(script, "wlan0".to_string(), WIFI).expect("startup");
 
         let out = net.rejoin(TrustedPtp::Silent).expect("the re-join");

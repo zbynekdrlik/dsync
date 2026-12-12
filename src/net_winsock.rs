@@ -80,8 +80,9 @@ pub struct WinsockPtpNetwork {
     /// dsync#112: the interface address the sockets joined on (what a re-join compares with).
     interface_ip: Ipv4Addr,
     /// dsync#112: the address the grandmaster's time (`ptp::is_time_message`) was last
-    /// received on; the interface that carries it is where a re-join goes first.
-    home_ip: Ipv4Addr,
+    /// received on; the interface that carries it is where a re-join goes first. `None` until
+    /// one arrives: the startup address is no home (dsync#230).
+    home_ip: Option<Ipv4Addr>,
 }
 
 impl WinsockPtpNetwork {
@@ -135,7 +136,7 @@ impl WinsockPtpNetwork {
             qpc_frequency,
             timestamping_enabled,
             interface_ip,
-            home_ip: interface_ip,
+            home_ip: None,
         })
     }
 
@@ -581,7 +582,7 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
             // dsync#112: the grandmaster's time arrives on this join, so its address is the
             // home a re-join looks for (nothing else moves it).
             if crate::ptp::is_time_message(data) {
-                self.home_ip = self.interface_ip;
+                self.home_ip = Some(self.interface_ip);
             }
         }
         Ok(received)
@@ -602,8 +603,11 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
         // The interface that carries the home address first (a re-plugged NIC may come back
         // behind other interfaces in the listing order), else the startup resolver. When neither
         // finds one, the old sockets stay (nothing better to join on).
-        let (iface, ip) = match crate::net::interface_with_ip(self.home_ip) {
-            Some(name) => (name, self.home_ip),
+        let home = self
+            .home_ip
+            .and_then(|home| Some((crate::net::interface_with_ip(home)?, home)));
+        let (iface, ip) = match home {
+            Some(found) => found,
             None => crate::net::get_default_interface()?,
         };
         // Close both old sockets FIRST: their membership may belong to a NIC that is gone, and two
