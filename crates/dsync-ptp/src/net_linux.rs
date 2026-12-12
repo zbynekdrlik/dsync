@@ -649,6 +649,39 @@ mod tests {
         assert_eq!(round_trip(net, event, &sync).as_deref(), Some(&sync[..]));
     }
 
+    const WIFI: Ipv4Addr = Ipv4Addr::new(10, 77, 9, 177);
+    const DANTE: Ipv4Addr = Ipv4Addr::new(10, 77, 7, 109);
+
+    /// dsync#230 (alex-nb, 11.12.2026): the Dante NIC had no routable IPv4 at the start, so the
+    /// startup joined the Wi-Fi. No grandmaster was ever heard there, so it is no home: once the
+    /// NIC has its lease, the re-join asks the resolver and joins it, instead of the Wi-Fi again.
+    #[test]
+    fn a_startup_join_that_never_heard_the_grandmaster_is_no_home_230() {
+        let mut script = ScriptedSockets::default();
+        script.carrying.insert(WIFI, "wlan0".to_string());
+        script.carrying.insert(DANTE, "eth4".to_string());
+        script
+            .interfaces
+            .push_back(Ok(("eth4".to_string(), DANTE)));
+        let mut net = UdpPtpNetwork::join(script, "wlan0".to_string(), WIFI).expect("startup");
+
+        let out = net.rejoin(TrustedPtp::Silent).expect("the re-join");
+        assert_eq!(
+            (out.iface.as_str(), out.ip, out.changed),
+            ("eth4", DANTE, true),
+            "the interface the resolver answers now, not the never-heard startup one"
+        );
+        assert_eq!(net.factory.resolves, 1);
+
+        // Once the grandmaster is heard on the Dante NIC, it is the home.
+        hear_the_grandmaster(&mut net);
+        net.factory
+            .interfaces
+            .push_back(Ok(("wlan0".to_string(), WIFI)));
+        net.rejoin(TrustedPtp::Silent).expect("the 2nd re-join");
+        assert_eq!(net.interface(), Some(("eth4", DANTE)));
+    }
+
     #[test]
     fn a_stray_datagram_on_a_fallback_join_never_moves_the_home_112() {
         // The NIC is unplugged, the re-join falls back to tailscale0, and something that is not
