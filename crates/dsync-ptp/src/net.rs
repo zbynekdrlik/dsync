@@ -723,6 +723,42 @@ mod tests {
         // Error case is acceptable on minimal test environments
     }
 
+    /// dsync#230 (alex-nb): on Windows `if_addrs` names an adapter by its GUID, so a Wi-Fi is
+    /// only known as wireless by the adapter list (IEEE 802.11 type, or its friendly name). The
+    /// default interface skips it even when it is listed before the Dante NIC.
+    #[test]
+    fn the_default_interface_skips_a_wifi_named_by_its_guid_230() {
+        let wifi = "{B1FE0C2A-0000-4000-8000-000000000001}".to_string();
+        let dante = "{7C3D9E10-0000-4000-8000-000000000002}".to_string();
+        let ifaces = vec![
+            (wifi.clone(), Ipv4Addr::new(10, 77, 9, 177)),
+            (dante.clone(), Ipv4Addr::new(10, 77, 7, 109)),
+        ];
+        let wireless_ids = vec![r"\Device\NPF_{b1fe0c2a-0000-4000-8000-000000000001}".to_string()];
+        assert_eq!(
+            pick_default_interface(&ifaces, &wireless_ids, |_| true),
+            Some((dante, Ipv4Addr::new(10, 77, 7, 109)))
+        );
+        // A wireless interface is still taken when it is the only bindable one.
+        assert_eq!(
+            pick_default_interface(&ifaces, &wireless_ids, |ip| ip.octets()[2] == 9),
+            Some((wifi, Ipv4Addr::new(10, 77, 9, 177)))
+        );
+        // By name (Linux `wlan0`), as before; loopback never.
+        let linux = vec![
+            ("lo".to_string(), Ipv4Addr::LOCALHOST),
+            ("wlan0".to_string(), Ipv4Addr::new(192, 168, 1, 5)),
+            ("eth0".to_string(), Ipv4Addr::new(10, 77, 9, 202)),
+        ];
+        assert_eq!(
+            pick_default_interface(&linux, &[], |_| true),
+            Some(("eth0".to_string(), Ipv4Addr::new(10, 77, 9, 202)))
+        );
+        assert_eq!(pick_default_interface(&linux[..1], &[], |_| true), None);
+        assert!(is_wireless_interface("Wi-Fi", &[]));
+        assert!(!is_wireless_interface("Ethernet 4", &[]));
+    }
+
     /// dsync#112: the interface carrying an address is found by that address.
     #[test]
     fn interface_with_ip_finds_the_interface_by_its_address_112() {
