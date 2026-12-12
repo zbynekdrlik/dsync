@@ -376,10 +376,11 @@ pub struct NpcapPtpNetwork {
     gm_allowlist: crate::gm_filter::GmAllowlist,
     /// `(device, IPv4)` of the last capture that opened: what a re-join's `changed` compares with.
     last_join: (String, Ipv4Addr),
-    /// The address the grandmaster's time was last received on (the startup one until a time
-    /// message, `ptp::is_time_message`, arrives on a later capture): the device that carries it
-    /// comes before the name fallback in a re-join.
-    home_ip: Ipv4Addr,
+    /// The address the grandmaster's time was last received on (a time message,
+    /// `ptp::is_time_message`): the device that carries it comes before the name fallback in a
+    /// re-join. `None` until one arrives: the startup address is no home (dsync#230, alex-nb: a
+    /// startup on the Wi-Fi, before the Dante NIC had its lease, held every re-join there).
+    home_ip: Option<Ipv4Addr>,
     /// dsync#131: the pinned interface (#212: one name or a canonical list); when set, the
     /// startup and every re-join use only a listed device (`select_pinned_device`).
     pinned: Option<String>,
@@ -427,7 +428,7 @@ impl NpcapPtpNetwork {
             hint: interface_name.to_string(),
             gm_allowlist: gm_allowlist.clone(),
             last_join,
-            home_ip: ip,
+            home_ip: None,
             pinned_joined: pinned.as_ref().map(|_| interface_name.to_string()),
             pinned: pinned.map(|(name, _)| name),
             recv_gate: crate::recv_errors::RecvErrorGate::new(),
@@ -437,8 +438,8 @@ impl NpcapPtpNetwork {
     /// dsync#206: the startup's open failed (at boot the Npcap device list can lag the adapter
     /// list): NO capture yet, the state a failed re-join leaves. The controller's re-join (#112)
     /// selects and opens on its schedule through the same `select_ptp_device` /
-    /// `open_ptp_capture`, `ip` (the default interface's) as the home it looks for after the
-    /// trusted-subnet rule. Unpinned only: a pinned startup waits in `pinned_wait`. Hostname
+    /// `open_ptp_capture`; `ip` (the default interface's) is only the last join (no home until the
+    /// grandmaster is heard, dsync#230). Unpinned only: a pinned startup waits in `pinned_wait`. Hostname
     /// allowlist entries are not resolved here: every re-join resolves them before it selects.
     pub fn unopened(
         interface_name: &str,
@@ -453,7 +454,7 @@ impl NpcapPtpNetwork {
             // No capture ever opened: the first re-join's `changed` is not claimed against a
             // friendly name that is never a device name (`\Device\NPF_{GUID}`).
             last_join: (String::new(), ip),
-            home_ip: ip,
+            home_ip: None,
             pinned: None,
             pinned_joined: None,
             recv_gate: crate::recv_errors::RecvErrorGate::new(),
@@ -530,7 +531,7 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
                     // dsync#112: the grandmaster's time arrives on this capture, so its
                     // address is the home a re-join looks for (nothing else moves it).
                     if crate::ptp::is_time_message(&result) {
-                        self.home_ip = joined_ip;
+                        self.home_ip = Some(joined_ip);
                     }
                     Ok(Some((result, payload_len, ts, Some(source_ip))))
                 } else {
@@ -603,7 +604,7 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
             );
         }
         // Select BEFORE dropping anything: a selection failure keeps the old capture.
-        let (device, ip) = select_ptp_device(&self.hint, &self.gm_allowlist, Some(self.home_ip))?;
+        let (device, ip) = select_ptp_device(&self.hint, &self.gm_allowlist, self.home_ip)?;
         self.reopen(device, ip, None)
     }
 }
