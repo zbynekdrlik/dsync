@@ -538,14 +538,13 @@ mod tests {
     }
 
     /// dsync#206: a startup whose open failed starts UNOPENED: nothing is received and nothing is
-    /// open; the first re-join opens the pair on the startup interface (it carries the address)
-    /// through the same `open_pair`, and both sockets then receive.
+    /// open; the first re-join opens the pair on the interface the resolver answers (no home
+    /// yet, dsync#230) through the same `open_pair`, and both sockets then receive.
     #[test]
     fn an_unopened_start_receives_nothing_and_the_first_rejoin_opens_it_206() {
         let mut script = ScriptedSockets::default();
-        script.carrying.insert(ETH0, "eth0".to_string());
-        // The resolver still answers the startup interface (dsync#230: an unopened start heard
-        // nothing, so the re-join may ask it).
+        // The resolver answers the startup interface (dsync#230: an unopened start heard
+        // nothing, so the re-join asks it).
         script.interfaces.push_back(Ok(("eth0".to_string(), ETH0)));
         let mut net = UdpPtpNetwork::unopened(script, "eth0".to_string(), ETH0);
         assert_eq!(net.interface(), None, "no sockets yet");

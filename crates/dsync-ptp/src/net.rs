@@ -16,36 +16,21 @@ pub use pinned_list::{
     PinnedChoice, PinnedOrder,
 };
 
+/// The first non-wireless bindable IPv4 interface (the OS default), else the first wireless one.
+/// The name is as `if_addrs` lists it: the interface name on Linux, the adapter GUID on Windows.
 pub fn get_default_interface() -> Result<(String, Ipv4Addr)> {
     let ifaces = if_addrs::get_if_addrs()?;
-
-    let mut best_iface = None;
-
-    for iface in &ifaces {
-        // Skip loopback and non-IPv4
-        let ip = match iface.addr.ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() => ip,
-            _ => continue,
-        };
-
-        // Skip wireless interfaces if possible
-        let name_lower = iface.name.to_lowercase();
-        let is_wireless = name_lower.contains("wireless")
-            || name_lower.contains("wi-fi")
-            || name_lower.contains("wlan");
-
-        // Verify we can actually bind to this IP
-        if is_ip_bindable(ip) {
-            if !is_wireless {
-                return Ok((iface.name.clone(), ip));
-            } else if best_iface.is_none() {
-                best_iface = Some((iface.name.clone(), ip));
-            }
-        }
-    }
-
-    if let Some(res) = best_iface {
-        return Ok(res);
+    let candidates: Vec<(String, Ipv4Addr)> = ifaces
+        .iter()
+        .filter_map(|iface| match iface.addr.ip() {
+            IpAddr::V4(ip) => Some((iface.name.clone(), ip)),
+            _ => None,
+        })
+        .collect();
+    if let Some(found) =
+        pick_default_interface(&candidates, &wireless_adapter_ids(), is_ip_bindable)
+    {
+        return Ok(found);
     }
 
     // Diagnostics
@@ -55,6 +40,66 @@ pub fn get_default_interface() -> Result<(String, Ipv4Addr)> {
     }
 
     Err(anyhow!("No suitable IPv4 interface found"))
+}
+
+/// dsync#230 — the default interface among `ifaces` (pure): the first bindable non-loopback
+/// IPv4 that is not wireless ([`is_wireless_interface`]), else the first bindable wireless one.
+pub fn pick_default_interface(
+    ifaces: &[(String, Ipv4Addr)],
+    wireless_ids: &[String],
+    bindable: impl Fn(Ipv4Addr) -> bool,
+) -> Option<(String, Ipv4Addr)> {
+    let mut wireless = None;
+    for (name, ip) in ifaces.iter().filter(|(_, ip)| !ip.is_loopback()) {
+        if !bindable(*ip) {
+            continue;
+        }
+        if !is_wireless_interface(name, wireless_ids) {
+            return Some((name.clone(), *ip));
+        }
+        wireless.get_or_insert_with(|| (name.clone(), *ip));
+    }
+    wireless
+}
+
+/// dsync#230 — whether the interface `name` is wireless: its name says so (Linux `wlan0`, a
+/// Windows friendly name `Wi-Fi`), or it is one of `wireless_ids` ([`wireless_adapter_ids`]: on
+/// Windows `if_addrs` names an adapter by its GUID, which never says so).
+pub fn is_wireless_interface(name: &str, wireless_ids: &[String]) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("wireless")
+        || lower.contains("wi-fi")
+        || lower.contains("wlan")
+        || wireless_ids
+            .iter()
+            .any(|id| normalize_windows_name(id).eq_ignore_ascii_case(normalize_windows_name(name)))
+}
+
+/// The names (friendly name and GUID) of every Windows adapter that is IEEE 802.11 or whose
+/// friendly name says it is wireless.
+#[cfg(windows)]
+fn wireless_adapter_ids() -> Vec<String> {
+    const IF_TYPE_IEEE80211: u32 = 71;
+    match windows_adapter_list() {
+        Ok(list) => list
+            .into_iter()
+            .filter(|(nic, if_type)| {
+                *if_type == IF_TYPE_IEEE80211
+                    || nic.names.iter().any(|n| is_wireless_interface(n, &[]))
+            })
+            .flat_map(|(nic, _)| nic.names)
+            .collect(),
+        Err(e) => {
+            log::warn!("[NET] cannot list the network adapters: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// Linux names its interfaces itself (`wlan0`, `wlp2s0`…): the name rule is enough.
+#[cfg(not(windows))]
+fn wireless_adapter_ids() -> Vec<String> {
+    Vec::new()
 }
 
 /// dsync#131 — what the pinned PTP interface (`system.interface` / `--interface`) is now.
@@ -199,8 +244,8 @@ fn nic_snapshots(spec: &str) -> Vec<NicSnapshot> {
 /// lists (also one with no address), named by its friendly name and its GUID.
 #[cfg(windows)]
 fn nic_snapshots(_spec: &str) -> Vec<NicSnapshot> {
-    match windows_adapters() {
-        Ok(nics) => nics,
+    match windows_adapter_list() {
+        Ok(list) => list.into_iter().map(|(nic, _)| nic).collect(),
         Err(e) => {
             log::warn!("[NET] cannot list the network adapters: {}", e);
             Vec::new()
@@ -208,8 +253,10 @@ fn nic_snapshots(_spec: &str) -> Vec<NicSnapshot> {
     }
 }
 
+/// Every adapter `GetAdaptersAddresses` lists, with its interface type (`IfType`, dsync#230: 71
+/// is IEEE 802.11).
 #[cfg(windows)]
-fn windows_adapters() -> Result<Vec<NicSnapshot>> {
+fn windows_adapter_list() -> Result<Vec<(NicSnapshot, u32)>> {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
         GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
@@ -264,7 +311,7 @@ fn windows_adapters() -> Result<Vec<NicSnapshot>> {
             }
             ua = u.Next;
         }
-        nics.push(NicSnapshot { names, ipv4 });
+        nics.push((NicSnapshot { names, ipv4 }, a.IfType));
         cur = a.Next;
     }
     Ok(nics)
