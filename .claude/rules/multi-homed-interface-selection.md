@@ -97,6 +97,9 @@ join to the NIC that reaches the grandmaster — not whichever NIC the OS enumer
 
 - `net::get_default_interface()` — first non-wireless bindable IPv4 NIC (the OS default). This is the
   FALLBACK / default-interface hint, and on a multi-homed box it can be the WRONG NIC.
+  Wireless = the name (`wlan0`, a friendly `Wi-Fi`) OR, on Windows, an adapter of `IfType` 71
+  (IEEE 802.11) matched by GUID (#230): `if_addrs` names a Windows adapter by its GUID, so the
+  name rule alone never fired there. The choice is the pure `net::pick_default_interface`.
 - `NpcapPtpNetwork::new(interface_name, gm_allowlist)` (`net_pcap.rs`, Windows-only) — the real
   Windows PTP capture. It calls `find_ptp_capture_device(gm_allowlist, fallback_name)` which
   enumerates pcap devices, asks `gm_filter` which NIC is on the trusted grandmaster subnet, and
