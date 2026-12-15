@@ -165,10 +165,10 @@ Since 1.35.25 (#233) every node also serves dcontroller's rig-service contract, 
 |---|---|---|
 | `app` | string | `"dsync"`. |
 | `run_id` | string | New at every process start. |
-| `health` | `"ok"` / `"warn"` / `"bad"` | dsync's own judgement. `bad`: the sync loop stopped (no iteration for > 3 s, the status is stale) or `clock_alarm.active`. `warn`: still starting, not phase-locked without an alarm, `ntp_failed`, `ntp_step_storm`, `date_correction_falling_behind`, `gm_allowlist_fail_open`, `ntp_server_unsynchronized`, or an unusable machine identity file. |
+| `health` | `"ok"` / `"warn"` / `"bad"` | dsync's own judgement. `bad`: the sync loop stopped (no iteration for > 3 s, the status is stale), never started (120 s after the daemon) or `clock_alarm.active`. `warn`: still starting, not phase-locked without an alarm, `ntp_failed`, `ntp_step_storm`, `date_correction_falling_behind`, `gm_allowlist_fail_open`, `ntp_server_unsynchronized`, an unreadable or invalid machine identity file, or an invalid `machine` in `config.json`. |
 | `problems` | list of strings | Why `health` is not `ok` (`[]` when it is), the `bad` reasons first. |
 | `contract` | integer | `2`. |
-| `machine` | `{name, addresses}` | `name`: the PC's rig name from `/etc/mediabox/machine.json` on a mediabox-built box, else `machine.name` in `config.json`; never the hostname, `null` when neither names it. `addresses`: the source's addresses, else every local IPv4 except loopback, link-local and 100.64.0.0/10 (tailscale). |
+| `machine` | `{name, addresses}` | `name`: the PC's rig name from `/etc/mediabox/machine.json` on a mediabox-built box, else `machine.name` in `config.json`; never the hostname, `null` when neither names it. `addresses`: the source's addresses, else every local IPv4 except loopback, link-local, 100.64.0.0/10 (tailscale) and Linux virtual interfaces (docker, bridges, VPNs). On Windows an adapter has no readable name here: set `machine.addresses` there. |
 | `state` | string | Always `"on"`. |
 | `switchable` | bool | Always `false`: dsync is the clock. |
 
@@ -178,7 +178,8 @@ Since 1.35.25 (#233) every node also serves dcontroller's rig-service contract, 
 - Every other path (`/status`, `/`) answers exactly as before.
 
 On a PC without the mediabox identity file, name the machine in `config.json` (the loader never
-writes this key; `addresses` is optional):
+writes this key; `addresses` is optional; an invalid block never fails the config, it only makes
+`/api/status` `warn`):
 
 ```json
 "machine": { "name": "mbc-snv", "addresses": ["10.77.8.5", "10.77.7.5"] }

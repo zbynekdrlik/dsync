@@ -70,7 +70,7 @@ impl LoopHeartbeat {
     }
 
     /// dsync#233: how long since the last beat, `None` while the loop has never iterated.
-    pub fn age_since_first_beat(&self) -> Option<Duration> {
+    pub fn age_once_beaten(&self) -> Option<Duration> {
         self.beaten.load(Ordering::Relaxed).then(|| self.age())
     }
 

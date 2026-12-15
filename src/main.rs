@@ -388,7 +388,7 @@ fn run_sync_loop(
     ntp_server_config: NtpServerConfig,
     http_status_config: HttpStatusConfig,
     config_state: ConfigState,
-    machine_config: Option<dsync::rig_contract::MachineConfig>,
+    machine_config: Option<serde_json::Value>,
 ) -> Result<()> {
     // Notify systemd (Linux) that we are starting
     #[cfg(unix)]
@@ -443,6 +443,7 @@ fn run_sync_loop(
                 heartbeat: Some(loop_heartbeat.clone()),
                 machine: machine_config,
                 identity_file: std::path::PathBuf::from(dsync::rig_contract::MEDIABOX_MACHINE_FILE),
+                started: Instant::now(),
             })),
         );
     } else {

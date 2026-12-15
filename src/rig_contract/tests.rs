@@ -78,7 +78,12 @@ fn a_loop_not_started_yet_is_warn_and_not_also_not_locked_233() {
         is_locked: false,
         ..SyncStatus::default()
     };
-    let (h, p) = judge(&s, LoopState::NotStarted);
+    let (h, p) = judge(
+        &s,
+        LoopState::NotStarted {
+            since: Duration::from_secs(5),
+        },
+    );
     assert_eq!(h, Health::Warn);
     assert_eq!(
         p,
@@ -157,17 +162,24 @@ fn bad_beats_warn_and_bad_problems_come_first_233() {
 
 #[test]
 fn loop_state_follows_the_heartbeat_age_233() {
-    assert_eq!(LoopState::from_age(None), LoopState::NotStarted);
+    let since = Duration::from_secs(7);
     assert_eq!(
-        LoopState::from_age(Some(Duration::from_millis(500))),
+        LoopState::from_age(None, since),
+        LoopState::NotStarted { since }
+    );
+    assert_eq!(
+        LoopState::from_age(Some(Duration::from_millis(500)), since),
         LoopState::Running
     );
     assert_eq!(
-        LoopState::from_age(Some(LOOP_STALE_AFTER)),
+        LoopState::from_age(Some(LOOP_STALE_AFTER), since),
         LoopState::Running
     );
     let ago = LOOP_STALE_AFTER + Duration::from_millis(1);
-    assert_eq!(LoopState::from_age(Some(ago)), LoopState::Stopped { ago });
+    assert_eq!(
+        LoopState::from_age(Some(ago), since),
+        LoopState::Stopped { ago }
+    );
 }
 
 #[test]
@@ -262,7 +274,7 @@ fn ctx(loop_state: LoopState, machine_problem: Option<String>) -> ContractContex
             name: Some("companion-snv".to_string()),
             addresses: vec![ip("10.77.8.30")],
         },
-        machine_problem,
+        machine_problems: machine_problem.into_iter().collect(),
     }
 }
 
@@ -344,4 +356,93 @@ fn the_api_paths_route_by_the_contract_233() {
         );
     }
     assert_eq!(api_route(b""), ApiRoute::NotApi);
+}
+
+#[test]
+fn a_loop_that_never_starts_turns_bad_after_the_bound_233() {
+    let s = SyncStatus::default();
+    let at = |secs| {
+        judge(
+            &s,
+            LoopState::NotStarted {
+                since: Duration::from_secs(secs),
+            },
+        )
+    };
+    assert_eq!(at(NOT_STARTED_BAD_AFTER.as_secs()).0, Health::Warn);
+    let (h, p) = at(NOT_STARTED_BAD_AFTER.as_secs() + 1);
+    assert_eq!(h, Health::Bad);
+    assert_eq!(
+        p,
+        vec!["the sync loop never started: 121 s since the daemon started".to_string()]
+    );
+}
+
+#[test]
+fn the_config_machine_is_parsed_and_a_bad_one_is_a_problem_233() {
+    assert_eq!(config_machine(None), (None, None));
+    assert_eq!(config_machine(Some(&serde_json::Value::Null)), (None, None));
+    let good = serde_json::json!({"name": "mbc-snv", "addresses": ["10.77.8.5"]});
+    assert_eq!(
+        config_machine(Some(&good)),
+        (
+            Some(MachineConfig {
+                name: Some("mbc-snv".to_string()),
+                addresses: Some(vec![ip("10.77.8.5")]),
+            }),
+            None
+        )
+    );
+    for bad in [
+        serde_json::json!({"addresses": ["nope"]}),
+        serde_json::json!({"name": 7}),
+        serde_json::json!("mbc-snv"),
+    ] {
+        let (m, problem) = config_machine(Some(&bad));
+        assert_eq!(m, None, "{bad}");
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|p| p.starts_with("machine in config.json is not valid")),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn virtual_interfaces_are_not_rig_networks_233() {
+    for name in [
+        "docker0",
+        "br-1a2b",
+        "veth9f",
+        "virbr0",
+        "tailscale0",
+        "wg0",
+        "tun0",
+        "lxcbr0",
+    ] {
+        assert!(is_virtual_interface(name), "{name}");
+    }
+    for name in ["eth0", "enp3s0", "eno1", "wlan0", "{4D36E972-E325-11CE}"] {
+        assert!(!is_virtual_interface(name), "{name}");
+    }
+}
+
+#[test]
+fn a_missing_identity_file_is_none_and_an_unreadable_one_is_a_problem_233() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("machine.json");
+    assert_eq!(read_identity_file(&missing), Ok(None));
+    std::fs::write(&missing, r#"{"name": "cam2"}"#).unwrap();
+    assert_eq!(
+        read_identity_file(&missing),
+        Ok(Some(r#"{"name": "cam2"}"#.to_string()))
+    );
+    // A directory at the path: it exists, and reading it fails with something other than
+    // NotFound (as EACCES would on a mediabox box).
+    let unreadable = dir.path().join("as-dir");
+    std::fs::create_dir(&unreadable).unwrap();
+    assert!(read_identity_file(&unreadable)
+        .unwrap_err()
+        .contains("cannot be read"));
 }

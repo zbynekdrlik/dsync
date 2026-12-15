@@ -18,7 +18,7 @@ use crate::date_step_trigger::{
     self, DateStepOutcome, DateStepRequest, Route, StepAnswer, DATE_STEP_REPLY_TIMEOUT,
     DATE_STEP_TAKEN_TIMEOUT,
 };
-use crate::rig_contract::{self, ApiRoute, ContractContext, LoopState, MachineConfig};
+use crate::rig_contract::{self, ApiRoute, ContractContext, LoopState};
 use crate::status::SyncStatus;
 use crate::sync_loop::LoopHeartbeat;
 use crate::ui_usage::{self, UsageRoute, UsageStore};
@@ -49,8 +49,12 @@ pub type Contract = Option<Arc<ContractSource>>;
 pub struct ContractSource {
     pub run_id: String,
     pub heartbeat: Option<Arc<LoopHeartbeat>>,
-    pub machine: Option<MachineConfig>,
+    /// `machine` from `config.json`, raw (parsed per request: a bad block is a `warn` problem).
+    pub machine: Option<serde_json::Value>,
     pub identity_file: std::path::PathBuf,
+    /// When the daemon started serving: a loop that never iterates turns `bad` after
+    /// [`rig_contract::NOT_STARTED_BAD_AFTER`].
+    pub started: std::time::Instant,
 }
 
 impl ContractSource {
@@ -58,20 +62,30 @@ impl ContractSource {
     /// file is < 1 KB, the interface list one OS call: bounded work on this connection's thread).
     fn context(&self) -> ContractContext {
         let loop_state = match &self.heartbeat {
-            Some(h) => LoopState::from_age(h.age_since_first_beat()),
+            Some(h) => LoopState::from_age(h.age_once_beaten(), self.started.elapsed()),
             None => LoopState::Running,
         };
-        let identity = rig_contract::read_identity_file(&self.identity_file);
-        let (machine, machine_problem) = rig_contract::resolve_machine(
+        let mut machine_problems = Vec::new();
+        let identity = match rig_contract::read_identity_file(&self.identity_file) {
+            Ok(text) => text,
+            Err(e) => {
+                machine_problems.push(e);
+                None
+            }
+        };
+        let (config, config_problem) = rig_contract::config_machine(self.machine.as_ref());
+        let (machine, identity_problem) = rig_contract::resolve_machine(
             identity.as_deref(),
-            self.machine.as_ref(),
+            config.as_ref(),
             &rig_contract::local_ipv4(),
         );
+        machine_problems.extend(identity_problem);
+        machine_problems.extend(config_problem);
         ContractContext {
             run_id: self.run_id.clone(),
             loop_state,
             machine,
-            machine_problem,
+            machine_problems,
         }
     }
 }
@@ -222,7 +236,7 @@ fn handle_connection(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 1024];
-    let n = stream.read(&mut buf).unwrap_or(0);
+    let n = read_request_head(&mut stream, &mut buf);
 
     // dsync#233: the rig-service contract's `/api/` paths. Every other path answers as before.
     match rig_contract::api_route(&buf[..n]) {
@@ -456,6 +470,24 @@ fn handle_usage_post(
     }
 }
 
+/// Read until the request head is complete (the blank line after the headers), the buffer is
+/// full, the peer closes or the read timeout passes (dsync#233 review: a request line split across
+/// packets must still route, or `GET /api/config` would get the status with 200). A request whose
+/// first packet already holds the head is read exactly as before (one read).
+fn read_request_head(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() {
+        match stream.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    n
+}
+
 /// dsync#233 — `GET /api/status`: the status snapshot with the contract fields.
 fn contract_status(
     status: &Arc<RwLock<SyncStatus>>,
@@ -470,7 +502,7 @@ fn contract_status(
                 name: None,
                 addresses: Vec::new(),
             },
-            machine_problem: None,
+            machine_problems: Vec::new(),
         },
     };
     // The lock is held only to copy the snapshot; the envelope is built after it is released.
@@ -947,11 +979,9 @@ mod tests {
         let source = ContractSource {
             run_id: "run-1".to_string(),
             heartbeat,
-            machine: Some(MachineConfig {
-                name: Some("fohabl".to_string()),
-                addresses: Some(vec!["10.77.8.21".parse().unwrap()]),
-            }),
+            machine: Some(serde_json::json!({"name": "fohabl", "addresses": ["10.77.8.21"]})),
             identity_file,
+            started: std::time::Instant::now(),
         };
         spawn_accept_loop(
             listener,
@@ -1067,5 +1097,65 @@ mod tests {
             assert!(h.starts_with("HTTP/1.1 200 OK"), "{path}: {h}");
             assert_eq!(body, expected, "{path}");
         }
+    }
+
+    #[test]
+    fn an_unreadable_identity_file_or_a_bad_config_machine_is_warn_on_the_wire_233() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_file = dir.path().join("machine.json");
+        std::fs::create_dir(&identity_file).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let source = ContractSource {
+            run_id: "r".to_string(),
+            heartbeat: Some(running_heartbeat()),
+            machine: Some(serde_json::json!({"name": 7})),
+            identity_file,
+            started: std::time::Instant::now(),
+        };
+        spawn_accept_loop(
+            listener,
+            locked_status(),
+            None,
+            None,
+            Some(Arc::new(source)),
+        );
+        let (_, body) = exchange(
+            port,
+            b"GET /api/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["health"], "warn");
+        let problems: Vec<&str> = v["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("cannot be read"), "{problems:?}");
+        assert!(
+            problems[1].starts_with("machine in config.json is not valid"),
+            "{problems:?}"
+        );
+        assert_eq!(v["machine"]["name"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_request_line_split_across_packets_still_routes_233() {
+        let (port, _dir) = contract_server(None, None);
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.write_all(b"GET /api/con").unwrap();
+        conn.flush().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        conn.write_all(b"fig HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"), "{response}");
     }
 }

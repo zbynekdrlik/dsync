@@ -34,6 +34,11 @@ pub const NEVER_SWITCHED_OFF: &str = "dsync is the clock: never switched off";
 /// server's (`crate::time_server::STATUS_STALE_AFTER`).
 pub const LOOP_STALE_AFTER: Duration = crate::time_server::STATUS_STALE_AFTER;
 
+/// A sync loop that has not run this long after the HTTP server started never will on its own
+/// (a startup that failed and returned, or a wait that never ends): `bad`, not "starting". A
+/// cold boot runs the loop within seconds; a pinned interface waits up to its own alarm.
+pub const NOT_STARTED_BAD_AFTER: Duration = Duration::from_secs(120);
+
 /// The service's own judgement of itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,9 +51,9 @@ pub enum Health {
 /// Where the sync loop stands, read from its heartbeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopState {
-    /// No iteration yet: the daemon is still starting (waiting for its interface, the boot
-    /// reading).
-    NotStarted,
+    /// No iteration yet, `since` the HTTP server started: the daemon is still starting (waiting
+    /// for its interface, the boot reading), or past [`NOT_STARTED_BAD_AFTER`] its start failed.
+    NotStarted { since: Duration },
     /// Iterating: the last iteration is within [`LOOP_STALE_AFTER`].
     Running,
     /// It iterated, and the last iteration is older than [`LOOP_STALE_AFTER`].
@@ -56,10 +61,11 @@ pub enum LoopState {
 }
 
 impl LoopState {
-    /// The state for a heartbeat that has beaten (`Some(age)`) or never has (`None`).
-    pub fn from_age(age: Option<Duration>) -> Self {
+    /// The state for a heartbeat that has beaten (`Some(age)`) or never has (`None`), `since`
+    /// the HTTP server started.
+    pub fn from_age(age: Option<Duration>, since: Duration) -> Self {
         match age {
-            None => LoopState::NotStarted,
+            None => LoopState::NotStarted { since },
             Some(ago) if ago > LOOP_STALE_AFTER => LoopState::Stopped { ago },
             Some(_) => LoopState::Running,
         }
@@ -81,7 +87,13 @@ pub fn judge(status: &SyncStatus, loop_state: LoopState) -> (Health, Vec<String>
 
     match loop_state {
         LoopState::Running => {}
-        LoopState::NotStarted => warn.push("starting: the sync loop has not run yet".to_string()),
+        LoopState::NotStarted { since } if since > NOT_STARTED_BAD_AFTER => bad.push(format!(
+            "the sync loop never started: {} s since the daemon started",
+            since.as_secs()
+        )),
+        LoopState::NotStarted { .. } => {
+            warn.push("starting: the sync loop has not run yet".to_string())
+        }
         LoopState::Stopped { ago } => bad.push(format!(
             "the sync loop stopped: last iteration {} s ago, this status is stale",
             ago.as_secs()
@@ -188,6 +200,46 @@ fn rig_addresses(list: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
     out
 }
 
+/// Parse `machine` from `config.json` (kept raw by the loader: a malformed block must never fail
+/// the whole config). A bad block is a problem and counts as absent.
+pub fn config_machine(raw: Option<&serde_json::Value>) -> (Option<MachineConfig>, Option<String>) {
+    match raw {
+        None | Some(serde_json::Value::Null) => (None, None),
+        Some(v) => match MachineConfig::deserialize(v) {
+            Ok(m) => (Some(m), None),
+            Err(e) => (
+                None,
+                Some(format!("machine in config.json is not valid: {}", e)),
+            ),
+        },
+    }
+}
+
+/// A virtual interface that is never a rig network: containers, bridges, VMs, VPN overlays (the
+/// Linux names; a Windows adapter is named by its GUID, so name it in `machine.addresses`).
+pub fn is_virtual_interface(name: &str) -> bool {
+    const PREFIXES: [&str; 16] = [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "tailscale",
+        "zt",
+        "wg",
+        "tun",
+        "tap",
+        "lxc",
+        "lxd",
+        "cni",
+        "flannel",
+        "podman",
+    ];
+    let n = name.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| n.starts_with(p))
+}
+
 /// The machine identity, by precedence: the mediabox identity file (`identity_file`, its text
 /// when it exists), then `config`. A source without addresses takes this PC's own (`local`),
 /// filtered to the rig's networks. A present but unusable identity file adds a problem and falls
@@ -223,11 +275,13 @@ pub fn resolve_machine(
     (Machine { name, addresses }, problem)
 }
 
-/// This PC's IPv4 addresses (every interface); empty when the list cannot be read.
+/// This PC's IPv4 addresses on non-virtual interfaces ([`is_virtual_interface`]); empty when
+/// the list cannot be read.
 pub fn local_ipv4() -> Vec<Ipv4Addr> {
     match if_addrs::get_if_addrs() {
         Ok(ifaces) => ifaces
             .into_iter()
+            .filter(|i| !is_virtual_interface(&i.name))
             .filter_map(|i| match i.ip() {
                 std::net::IpAddr::V4(v4) => Some(v4),
                 _ => None,
@@ -237,10 +291,15 @@ pub fn local_ipv4() -> Vec<Ipv4Addr> {
     }
 }
 
-/// The identity file's text, `None` when it does not exist (or cannot be read: a missing file
-/// is the normal case on every non-mediabox PC).
-pub fn read_identity_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
+/// The identity file's text, `Ok(None)` when it does not exist (the normal case on every
+/// non-mediabox PC). Any other read error is a problem: on a mediabox box the file is the
+/// authority, so an unreadable one must never pass silently as "no file".
+pub fn read_identity_file(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read: {}", path.display(), e)),
+    }
 }
 
 /// A run id new at every process start: the start's unix ns and the pid, in hex.
@@ -258,8 +317,9 @@ pub struct ContractContext {
     pub run_id: String,
     pub loop_state: LoopState,
     pub machine: Machine,
-    /// A problem found while resolving the machine (an unusable identity file).
-    pub machine_problem: Option<String>,
+    /// Problems found while resolving the machine (an unreadable or unusable identity file, a
+    /// malformed `machine` in `config.json`).
+    pub machine_problems: Vec<String>,
 }
 
 /// The `/api/status` body: every field of `status` as `/status` serves it, plus the contract
@@ -267,8 +327,8 @@ pub struct ContractContext {
 pub fn envelope(status: &SyncStatus, ctx: &ContractContext) -> serde_json::Result<Vec<u8>> {
     let mut value = serde_json::to_value(status)?;
     let (mut health, mut problems) = judge(status, ctx.loop_state);
-    if let Some(p) = &ctx.machine_problem {
-        problems.push(p.clone());
+    if !ctx.machine_problems.is_empty() {
+        problems.extend(ctx.machine_problems.iter().cloned());
         if health == Health::Ok {
             health = Health::Warn;
         }
