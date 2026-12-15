@@ -20,8 +20,9 @@ use windows::core::GUID;
 use windows::Win32::Networking::WinSock::{
     bind, closesocket, ioctlsocket, recvfrom, setsockopt, socket, WSACleanup, WSAGetLastError,
     WSAIoctl, WSAStartup, AF_INET, FIONBIO, INVALID_SOCKET, IN_ADDR, IPPROTO_IP, IPPROTO_UDP,
-    IP_ADD_MEMBERSHIP, IP_MULTICAST_LOOP, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKADDR_IN, SOCKET,
-    SOCKET_ERROR, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR, SO_TIMESTAMP, WSABUF, WSADATA, WSAMSG,
+    IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, IP_MULTICAST_LOOP, SIO_GET_EXTENSION_FUNCTION_POINTER,
+    SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR, SO_TIMESTAMP, WSABUF,
+    WSADATA, WSAMSG,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::IO::OVERLAPPED;
@@ -590,6 +591,42 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
 
     fn reset(&mut self) -> Result<()> {
         // No state to reset for Winsock sockets
+        Ok(())
+    }
+
+    fn refresh_membership(&mut self) -> Result<()> {
+        // dsync#235: both sockets drop the group first (one membership per interface), then
+        // both add it again: Windows sends a fresh unsolicited report.
+        let sockets = [self.socket_319, self.socket_320];
+        if sockets.iter().all(|s| *s == INVALID_SOCKET) {
+            return Ok(());
+        }
+        let mreq = IpMreq {
+            imr_multiaddr: u32::from_ne_bytes(PTP_MULTICAST.octets()),
+            imr_interface: u32::from_ne_bytes(self.interface_ip.octets()),
+        };
+        let set = |sock: SOCKET, opt: i32| unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_IP.0 as i32,
+                opt,
+                Some(std::slice::from_raw_parts(
+                    &mreq as *const IpMreq as *const u8,
+                    mem::size_of::<IpMreq>(),
+                )),
+            ) != SOCKET_ERROR
+        };
+        for sock in sockets.iter().filter(|s| **s != INVALID_SOCKET) {
+            let _ = set(*sock, IP_DROP_MEMBERSHIP as i32);
+        }
+        for sock in sockets.iter().filter(|s| **s != INVALID_SOCKET) {
+            if !set(*sock, IP_ADD_MEMBERSHIP as i32) {
+                return Err(anyhow!(
+                    "joining the PTP group again: WSA error {}",
+                    unsafe { WSAGetLastError().0 }
+                ));
+            }
+        }
         Ok(())
     }
 

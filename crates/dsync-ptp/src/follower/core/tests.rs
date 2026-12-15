@@ -1474,3 +1474,129 @@ fn the_boot_pulls_are_no_latency_step_218() {
         }
     }
 }
+
+/// dsync#235: on the return from a PTP outage the model must never read neither `locked` nor
+/// `holdover`. dstack's linked clock keeps the follower in use while it is one of the two
+/// (`anchored = locked || holdover`); before the fix `holdover` ended with the first packet and
+/// `locked` returned only after the re-engaged gate's 3 windows, and the media clock read
+/// `no source ready` for ~3 s (mediabox-besiedka-snv, 15.12.2026).
+#[test]
+fn the_return_from_an_outage_stays_in_holdover_until_the_lock_is_back_235() {
+    for seed in SEEDS {
+        let mut world = mbc_world(seed ^ 0x235);
+        let mut core = new_core(&world).with_seed(-5.4);
+        run_to_lock(&mut world, &mut core, 120);
+        for _ in 0..(60 * 4) {
+            world.tick(&mut [&mut core]);
+        }
+        world.silence(12_000_000_000, &mut [&mut core]);
+        let m = core.model();
+        assert!(m.holdover && !m.locked, "seed {seed:#x}: {m:?}");
+        let mut ticks = 0;
+        loop {
+            world.tick(&mut [&mut core]);
+            ticks += 1;
+            let m = core.model();
+            assert!(
+                m.locked || m.holdover,
+                "seed {seed:#x}: neither locked nor in holdover {ticks} ticks after PTP came back: {m:?}"
+            );
+            if m.locked {
+                assert!(!m.holdover, "locked again: the holdover ended, {m:?}");
+                break;
+            }
+            assert!(ticks < 60 * 4, "seed {seed:#x}: no re-lock in 60 s");
+        }
+    }
+}
+
+/// dsync#235: the bridge is bounded. Packets that come back but never let the gate lock again end
+/// the holdover after [`super::RECOVERY_HOLDOVER_MAX_NS`]: the model then honestly reads neither.
+#[test]
+fn a_return_that_never_locks_ends_the_holdover_after_the_bound_235() {
+    let mut world = mbc_world(SEEDS[1]);
+    let mut core = new_core(&world).with_seed(-5.4);
+    run_to_lock(&mut world, &mut core, 120);
+    world.silence(12_000_000_000, &mut [&mut core]);
+    // Back, but every window's e is scattered by milliseconds: the gate never sets.
+    world.jitter_ns = 3_000_000.0;
+    let back = world.t;
+    while world.t - back < super::RECOVERY_HOLDOVER_MAX_NS - 2 * SYNC_PERIOD_NS {
+        world.tick(&mut [&mut core]);
+        let m = core.model();
+        assert!(!m.locked, "{m:?}");
+        assert!(
+            m.holdover,
+            "{:.1}s after the return: {m:?}",
+            (world.t - back) as f64 / 1e9
+        );
+    }
+    for _ in 0..8 {
+        world.tick(&mut [&mut core]);
+    }
+    let m = core.model();
+    assert!(!m.locked && !m.holdover, "{m:?}");
+}
+
+/// dsync#235 (review): a second outage during the bridge, and a return that re-anchors (the
+/// receive delay moved 2 ms during the outage: a `Realigned` re-engagement), both stay bridged
+/// until the lock; the re-anchor is counted.
+#[test]
+fn a_re_outage_or_a_re_anchor_during_the_return_stays_bridged_to_the_lock_235() {
+    for delivery_ns in [0, 2_000_000] {
+        let mut world = mbc_world(SEEDS[2]);
+        let mut core = new_core(&world).with_seed(-5.4);
+        run_to_lock(&mut world, &mut core, 120);
+        for _ in 0..(60 * 4) {
+            world.tick(&mut [&mut core]);
+        }
+        let reanchors = core.model().reanchors;
+        world.silence(12_000_000_000, &mut [&mut core]);
+        world.tick(&mut [&mut core]);
+        assert!(core.model().holdover, "{:?}", core.model());
+        // Out again before it locked, and back with the delivery delay moved.
+        world.silence(12_000_000_000, &mut [&mut core]);
+        world.delivery_ns = delivery_ns;
+        let mut ticks = 0;
+        loop {
+            world.tick(&mut [&mut core]);
+            ticks += 1;
+            let m = core.model();
+            assert!(
+                m.locked || m.holdover,
+                "delivery {delivery_ns}: tick {ticks}: {m:?}"
+            );
+            if m.locked {
+                break;
+            }
+            assert!(ticks < 60 * 4, "no re-lock in 60 s: {m:?}");
+        }
+        if delivery_ns > 0 {
+            assert!(
+                core.model().reanchors > reanchors,
+                "the re-anchor is counted"
+            );
+        }
+    }
+}
+
+/// dsync#235 (review): an outage that began before the first lock is not bridged: the model was
+/// never usable, so it reads neither once PTP is back and until it locks.
+#[test]
+fn an_outage_before_the_first_lock_is_not_bridged_235() {
+    let mut world = mbc_world(SEEDS[3]);
+    let mut core = new_core(&world);
+    while !core.model().anchored {
+        assert!(world.t < 60_000_000_000, "no anchor within 60 s");
+        world.tick(&mut [&mut core]);
+    }
+    assert!(!core.model().locked);
+    world.silence(12_000_000_000, &mut [&mut core]);
+    assert!(
+        core.model().holdover,
+        "anchored and stale: holdover, as before"
+    );
+    world.tick(&mut [&mut core]);
+    let m = core.model();
+    assert!(!m.locked && !m.holdover, "never locked: no bridge, {m:?}");
+}

@@ -168,6 +168,15 @@ arithmetic bit-for-bit. `MonoNs` lets the follower and its simulations run witho
 - Holdover: no allowed time message for `REJOIN_AFTER` (10 s). The follower then holds the
   integrator, drops the measurement and clears the gate. The re-join follows `ptp_rejoin`'s
   schedule.
+- **The holdover bridges the return (#235, v1.35.26).** dstack's linked clock keeps the follower
+  in use while `locked || holdover`. The gate re-locks only 3 windows after PTP is back, so
+  `holdover` now stays set from the first packet back until the gate locks
+  (`recovering_since_ns`, at most `RECOVERY_HOLDOVER_MAX_NS` = 60 s, then honestly neither).
+  The bridge applies only to a clock that was LOCKED when the outage began (`locked_at_outage`;
+  a second outage inside the bridge keeps it). The time is continuous except a re-anchor
+  (`Realigned` > 1 ms), which moves `reanchors`.
+  Before, mediabox-besiedka-snv read `no source ready` for ~3 s at every return. Any consumer
+  flag must answer "is this clock usable right now" without a gap between two states.
 
 ## Testing it
 

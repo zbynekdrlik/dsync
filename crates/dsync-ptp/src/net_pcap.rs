@@ -258,7 +258,7 @@ struct PtpCapture {
     capture: Capture,
     // Keep the socket alive for IGMP multicast membership (dropped on close);
     // ONE ephemeral-port socket holds the 224.0.1.129 membership (dsync#109).
-    _igmp_sock: UdpSocket,
+    igmp_sock: UdpSocket,
     /// The Npcap device name (a replaced NIC is another device) and the IPv4 joined on.
     device_name: String,
     iface_ip: Ipv4Addr,
@@ -358,7 +358,7 @@ fn open_ptp_capture(device: Device, iface_ip: Ipv4Addr) -> Result<PtpCapture> {
 
     Ok(PtpCapture {
         capture,
-        _igmp_sock: igmp_sock,
+        igmp_sock: igmp_sock,
         device_name: device.name,
         iface_ip,
     })
@@ -565,6 +565,14 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
     fn reset(&mut self) -> Result<()> {
         // Npcap doesn't need explicit reset
         Ok(())
+    }
+
+    fn refresh_membership(&mut self) -> Result<()> {
+        let Some(open) = self.open.as_ref() else {
+            return Ok(());
+        };
+        // dsync#235: the one socket holding the membership leaves and joins again.
+        crate::net::refresh_group(&[&open.igmp_sock], open.iface_ip)
     }
 
     /// dsync#112 — re-open the capture after a NIC swap (a dead handle keeps failing with

@@ -187,6 +187,15 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
         Ok(())
     }
 
+    fn refresh_membership(&mut self) -> Result<()> {
+        let Some(joined) = self.joined.as_ref() else {
+            return Ok(());
+        };
+        // dsync#235: both sockets leave first, or the kernel's count stays above 0 and no
+        // report goes out.
+        net::refresh_group(&[&joined.event, &joined.general], joined.ip)
+    }
+
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome> {
         // The interface NOW. First the one that carries the home address (where PTP was last
         // received): a re-plugged NIC comes back with a new, higher ifindex and often a new name,

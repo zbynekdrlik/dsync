@@ -35,6 +35,8 @@ const _: () = assert!(crate::ptp_rejoin::REJOIN_AFTER.as_secs() == PTP_TIMEOUT_S
 pub(super) struct PtpLiveness {
     /// When the next re-join of the current silence is due.
     pub(super) schedule: RejoinSchedule,
+    /// dsync#235: when the PTP group membership is re-sent while PTP flows.
+    pub(super) membership: crate::ptp_rejoin::MembershipRefresh,
     /// Allowed PTP packets of the last 10 s (`ptp_rx_pps`, `last_ptp_rx_age_s`).
     pub(super) rx: RxWindow,
     /// `/status.rejoin`.
@@ -190,6 +192,34 @@ where
         }
     }
 
+    /// dsync#235 — every loop iteration: re-send the PTP group membership on its period while PTP
+    /// is live (no IGMP querier on the path = the switch forgets it after 260 s). A failure is a
+    /// WARN and is tried again after [`crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER`] (a failed
+    /// join may have left the group dropped); it never touches the clock.
+    pub(super) fn maybe_refresh_membership(&mut self, now: Instant) {
+        let stale = self.ptp_stale_at(now);
+        if !self.ptp_liveness.membership.due(now, stale) {
+            return;
+        }
+        match self.network.refresh_membership() {
+            Ok(()) => {
+                if self.ptp_liveness.membership.succeeded() {
+                    info!("[NET] PTP group membership re-sent again");
+                } else {
+                    debug!("[NET] PTP group membership re-sent");
+                }
+            }
+            Err(e) => {
+                let retry = crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs();
+                if self.ptp_liveness.membership.failed(now) {
+                    warn!("[NET] re-sending the PTP group membership failed: {e:#} (tried again every {retry}s)");
+                } else {
+                    debug!("[NET] re-sending the PTP group membership failed again: {e:#}");
+                }
+            }
+        }
+    }
+
     /// Every loop iteration: re-join the PTP multicast group when PTP is stale and the schedule
     /// says so. An error is logged, published and retried on the schedule; it is never fatal.
     pub(super) fn maybe_rejoin_ptp(&mut self, now: Instant) {
@@ -293,6 +323,8 @@ where
     /// A successful re-join (#112, #191): logged, recorded in `/status.rejoin`, the joined
     /// interface published, and the fallback socket joined again on it (#129).
     fn note_rejoined(&mut self, outcome: &crate::traits::RejoinOutcome, epoch_s: u64) {
+        // dsync#235: the join just sent its own report.
+        self.ptp_liveness.membership.note_join(Instant::now());
         info!(
             "[NET] PTP multicast re-joined on {} ({}){}",
             outcome.iface,

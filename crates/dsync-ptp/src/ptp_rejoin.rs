@@ -196,8 +196,121 @@ impl RejoinStatus {
     }
 }
 
+/// dsync#235 — how often the PTP group membership is re-sent while PTP flows. A host sends an
+/// unsolicited IGMP report only when it joins; without a querier on the path a snooping switch
+/// ages the membership out after 260 s (2 × 125 s + 10 s), and the flow stops until the stale
+/// re-join (mediabox-besiedka-snv: a loss every 4 min 11-21 s). Re-sent well inside that, so a
+/// lost report or two still refresh in time.
+pub const MEMBERSHIP_REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// dsync#235 — a failed refresh is tried again after this (not a whole period): its drop may have
+/// succeeded and its join failed, leaving the group dropped.
+pub const MEMBERSHIP_RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// The IGMP membership interval with the RFC defaults (robustness 2 × query interval 125 s +
+/// query response 10 s): how long a snooping switch keeps a membership it heard no report for.
+pub const IGMP_MEMBERSHIP_INTERVAL: Duration = Duration::from_secs(260);
+
+const _: () = assert!(
+    MEMBERSHIP_REFRESH_EVERY.as_secs() * 4 <= IGMP_MEMBERSHIP_INTERVAL.as_secs(),
+    "a refresh period under a quarter of the membership interval"
+);
+
+/// dsync#235 — when to re-send the PTP group membership ([`crate::network::PtpNetwork::refresh_membership`]):
+/// every [`MEMBERSHIP_REFRESH_EVERY`] while PTP is live, never while stale (the re-join joins
+/// then), counted from the last join or refresh.
+#[derive(Clone, Debug)]
+pub struct MembershipRefresh {
+    last: Instant,
+    /// The last refresh failed (one WARN per failure streak, never one per retry).
+    failing: bool,
+}
+
+impl Default for MembershipRefresh {
+    /// Counted from now (a controller is built right after its startup join).
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl MembershipRefresh {
+    /// A join (the startup's) made at `now`: the kernel reported it then.
+    pub fn new(now: Instant) -> Self {
+        MembershipRefresh {
+            last: now,
+            failing: false,
+        }
+    }
+
+    /// A join or a re-join was made at `now` (it sent its own report, so it also ends a failure
+    /// streak: the next failure WARNs again).
+    pub fn note_join(&mut self, now: Instant) {
+        self.last = now;
+        self.failing = false;
+    }
+
+    /// The refresh made at `now` failed: the next one is due [`MEMBERSHIP_RETRY_AFTER`] later
+    /// (never a tight retry, never a whole period).
+    /// Returns `true` for the first failure of a streak (the caller WARNs once, then logs the
+    /// retries at debug).
+    pub fn failed(&mut self, now: Instant) -> bool {
+        self.last = now
+            .checked_sub(MEMBERSHIP_REFRESH_EVERY - MEMBERSHIP_RETRY_AFTER)
+            .unwrap_or(now);
+        !std::mem::replace(&mut self.failing, true)
+    }
+
+    /// The refresh worked; returns `true` when it ends a failure streak.
+    pub fn succeeded(&mut self) -> bool {
+        std::mem::replace(&mut self.failing, false)
+    }
+
+    /// Whether a refresh is due at `now`; `true` records it as made (a failure then calls
+    /// [`Self::failed`]).
+    pub fn due(&mut self, now: Instant, stale: bool) -> bool {
+        if stale || now.saturating_duration_since(self.last) < MEMBERSHIP_REFRESH_EVERY {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_membership_is_re_sent_every_minute_while_ptp_flows_and_never_while_stale_235() {
+        let t0 = Instant::now();
+        let mut r = MembershipRefresh::new(t0);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!r.due(at(59), false), "a minute after the join");
+        assert!(r.due(at(60), false));
+        assert!(
+            !r.due(at(61), false),
+            "recorded: the next one a minute later"
+        );
+        assert!(!r.due(at(119), false));
+        assert!(!r.due(at(125), true), "never while stale");
+        assert!(r.due(at(126), false), "due again once live");
+        r.note_join(at(150));
+        assert!(!r.due(at(209), false), "a re-join counts as a refresh");
+        assert!(r.due(at(210), false));
+        assert!(r.failed(at(210)), "the first failure of a streak");
+        assert!(!r.due(at(214), false), "a failure is tried again after 5 s");
+        assert!(r.due(at(215), false));
+        assert!(!r.failed(at(215)), "a retry's failure: no second WARN");
+        assert!(r.due(at(220), false));
+        assert!(r.succeeded(), "the streak ends");
+        assert!(!r.succeeded());
+        assert!(!r.due(at(279), false), "then on the period again");
+        assert!(r.due(at(280), false));
+        // A failure, then a re-join (a successful send): the next failure is a new streak.
+        assert!(r.failed(at(280)));
+        r.note_join(at(300));
+        assert!(r.due(at(360), false));
+        assert!(r.failed(at(360)), "a re-join ended the old streak");
+    }
+
     use super::*;
 
     fn s(secs: u64) -> Duration {

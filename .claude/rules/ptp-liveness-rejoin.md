@@ -130,6 +130,30 @@ offset `D` from its own NTP-stepped wall: 29.9.2026, −19.8 ms, every box stepp
     the CALLER-judges route for the list's Stay/MoveOn (`TrustedPtp`); the unpinned home address
     still moves on any time message.
 
+## The membership refresh while PTP flows (#235, v1.35.26)
+
+- A host sends an unsolicited IGMP report only at the join. Without a querier on the path, a
+  snooping switch ages the membership in 260 s and the flow stops: a loss every ~4 min 11-21 s
+  (mediabox-besiedka-snv VLAN 70; strih-pp in #226 was the same shape on the wrong leg).
+- `PtpNetwork::refresh_membership` (no default, every backend): drop the group on EVERY socket
+  of the join, then add it on each (`net::refresh_group`). Dropping one of two sockets leaves the
+  kernel's per-interface count above 0 and no report goes out. Npcap: its one IGMP socket.
+  Winsock: `IP_DROP_MEMBERSHIP` / `IP_ADD_MEMBERSHIP`.
+- `ptp_rejoin::MembershipRefresh`: every `MEMBERSHIP_REFRESH_EVERY` (60 s, a const assert
+  keeps it ≤ a quarter of 260 s) while NOT stale. A re-join counts as one (`note_join`). The
+  controller (`maybe_refresh_membership`, every loop iteration after the re-join) and the
+  follower thread both run it. A failure is a WARN and is tried again after
+  `MEMBERSHIP_RETRY_AFTER` (5 s): its drop may have worked and its join not, so the group may be
+  dropped. The follower's look is the seam `follower::maintain_membership`.
+- **The cost:** each refresh is a LEAVE then a JOIN. A snooping switch with fast-leave may prune
+  the port between the two, so a Sync can be lost about once a minute (not measured on a real
+  switch). That is far cheaper than the 10 s outage every 260 s.
+- **Limit:** another socket on the same host and interface holding the group keeps it joined
+  through the drop, so no report is sent. The service on `eno1` and dlisten on `eno1.70` are
+  separate interfaces. The real fix is a querier on the switch path.
+- Test: `net::tests::a_refresh_leaves_every_socket_joined_and_receiving_235` on real multicast
+  sockets on `lo` (a second plain join fails = still a member; a datagram to the group arrives).
+
 ## Is `D` re-derived at re-lock? (the finding, 29.9.2026)
 
 No, not in-process. `PhaseLockCore::on_window` anchors `D` only while the anchor is `None`
