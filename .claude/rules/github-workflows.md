@@ -102,3 +102,7 @@ rerun re-attempts everything a human would expect it to.
 - The tag-push `Release` run reports `headBranch: master`, not the tag name. A waiter that matches
   `v1.35.x` in `headBranch` never matches. Match on the run being newer than the merge, or read
   `gh release view vX.Y.Z --json assets`.
+- `Build Check` compiles EVERY test target, `main.rs`'s own `mod tests` too, which neither
+  `cargo test --lib` nor `--test '*'` builds. A new `Config` field broke only that (#233,
+  `config_with_ntp`). Before a push that changes a struct, run `cargo test --no-run` (all
+  targets) and `cargo check --tests --target x86_64-pc-windows-gnu`.

@@ -940,6 +940,7 @@ mod tests {
             ntp_server_mode: NtpServerConfig::default(),
             http_status: HttpStatusConfig::default(),
             system: SystemConfig::default(),
+            machine: None,
         }
     }
 
