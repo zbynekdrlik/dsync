@@ -192,11 +192,10 @@ where
         }
     }
 
-    /// Every loop iteration: re-join the PTP multicast group when PTP is stale and the schedule
-    /// says so. An error is logged, published and retried on the schedule; it is never fatal.
     /// dsync#235 — every loop iteration: re-send the PTP group membership on its period while PTP
     /// is live (no IGMP querier on the path = the switch forgets it after 260 s). A failure is a
-    /// WARN and waits for the next period; it never touches the clock.
+    /// WARN and is tried again after [`crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER`] (a failed
+    /// join may have left the group dropped); it never touches the clock.
     pub(super) fn maybe_refresh_membership(&mut self, now: Instant) {
         let stale = self.ptp_stale_at(now);
         if !self.ptp_liveness.membership.due(now, stale) {
@@ -204,13 +203,18 @@ where
         }
         match self.network.refresh_membership() {
             Ok(()) => debug!("[NET] PTP group membership re-sent"),
-            Err(e) => warn!(
-                "[NET] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
-                crate::ptp_rejoin::MEMBERSHIP_REFRESH_EVERY.as_secs()
-            ),
+            Err(e) => {
+                self.ptp_liveness.membership.failed(now);
+                warn!(
+                    "[NET] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
+                    crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs()
+                )
+            }
         }
     }
 
+    /// Every loop iteration: re-join the PTP multicast group when PTP is stale and the schedule
+    /// says so. An error is logged, published and retried on the schedule; it is never fatal.
     pub(super) fn maybe_rejoin_ptp(&mut self, now: Instant) {
         if !self.ptp_stale_at(now) {
             return;

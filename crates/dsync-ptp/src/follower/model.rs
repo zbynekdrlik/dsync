@@ -70,9 +70,11 @@ pub struct ClockModel {
     /// 4, on disengagement, and while PTP is stale.
     pub locked: bool,
     /// No allowed PTP time message for 10 s: the model runs on the learned frequency. dsync#235:
-    /// it stays set after PTP returns until `locked` is back (at most 60 s), so a consumer that
-    /// uses the clock while `locked || holdover` never sees a gap at the return; the published time
-    /// is continuous throughout (a re-anchor still moves `reanchors`).
+    /// when the clock was locked as the outage began, it stays set after PTP returns until
+    /// `locked` is back (at most 60 s), so a consumer that uses the clock while
+    /// `locked || holdover` never sees a gap at the return. The published time is continuous
+    /// except at a re-anchor (a re-engagement > 1 ms off), which moves `reanchors`: a consumer
+    /// re-syncs on it as on any re-anchor.
     pub holdover: bool,
     /// The model: `ptp(m) = ptp0 + (m − m0)·(1 + rate·10⁻⁶)`.
     pub m0: i64,

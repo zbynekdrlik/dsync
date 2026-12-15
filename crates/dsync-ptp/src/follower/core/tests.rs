@@ -1537,3 +1537,65 @@ fn a_return_that_never_locks_ends_the_holdover_after_the_bound_235() {
     let m = core.model();
     assert!(!m.locked && !m.holdover, "{m:?}");
 }
+
+/// dsync#235 (review): a second outage during the bridge, and a return that re-anchors (the
+/// receive delay moved 2 ms during the outage: a `Realigned` re-engagement), both stay bridged
+/// until the lock; the re-anchor is counted.
+#[test]
+fn a_re_outage_or_a_re_anchor_during_the_return_stays_bridged_to_the_lock_235() {
+    for delivery_ns in [0, 2_000_000] {
+        let mut world = mbc_world(SEEDS[2]);
+        let mut core = new_core(&world).with_seed(-5.4);
+        run_to_lock(&mut world, &mut core, 120);
+        for _ in 0..(60 * 4) {
+            world.tick(&mut [&mut core]);
+        }
+        let reanchors = core.model().reanchors;
+        world.silence(12_000_000_000, &mut [&mut core]);
+        world.tick(&mut [&mut core]);
+        assert!(core.model().holdover, "{:?}", core.model());
+        // Out again before it locked, and back with the delivery delay moved.
+        world.silence(12_000_000_000, &mut [&mut core]);
+        world.delivery_ns = delivery_ns;
+        let mut ticks = 0;
+        loop {
+            world.tick(&mut [&mut core]);
+            ticks += 1;
+            let m = core.model();
+            assert!(
+                m.locked || m.holdover,
+                "delivery {delivery_ns}: tick {ticks}: {m:?}"
+            );
+            if m.locked {
+                break;
+            }
+            assert!(ticks < 60 * 4, "no re-lock in 60 s: {m:?}");
+        }
+        if delivery_ns > 0 {
+            assert!(
+                core.model().reanchors > reanchors,
+                "the re-anchor is counted"
+            );
+        }
+    }
+}
+
+/// dsync#235 (review): an outage that began before the first lock is not bridged: the model was
+/// never usable, so it reads neither once PTP is back and until it locks.
+#[test]
+fn an_outage_before_the_first_lock_is_not_bridged_235() {
+    let mut world = mbc_world(SEEDS[3]);
+    let mut core = new_core(&world);
+    while !core.model().anchored {
+        world.tick(&mut [&mut core]);
+    }
+    assert!(!core.model().locked);
+    world.silence(12_000_000_000, &mut [&mut core]);
+    assert!(
+        core.model().holdover,
+        "anchored and stale: holdover, as before"
+    );
+    world.tick(&mut [&mut core]);
+    let m = core.model();
+    assert!(!m.locked && !m.holdover, "never locked: no bridge, {m:?}");
+}

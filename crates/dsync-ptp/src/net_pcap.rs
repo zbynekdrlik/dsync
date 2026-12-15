@@ -567,10 +567,6 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
         Ok(())
     }
 
-    /// dsync#112 — re-open the capture after a NIC swap (a dead handle keeps failing with
-    /// ERROR_DEVICE_REMOVED) or any other silence: the startup selection with the home address
-    /// (the trusted subnet, then the device that carries the home address, then the name
-    /// fallback), on the default interface and the allowlist resolved NOW.
     fn refresh_membership(&mut self) -> Result<()> {
         let Some(open) = self.open.as_ref() else {
             return Ok(());
@@ -579,6 +575,10 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
         crate::net::refresh_group(&[&open.igmp_sock], open.iface_ip)
     }
 
+    /// dsync#112 — re-open the capture after a NIC swap (a dead handle keeps failing with
+    /// ERROR_DEVICE_REMOVED) or any other silence: the startup selection with the home address
+    /// (the trusted subnet, then the device that carries the home address, then the name
+    /// fallback), on the default interface and the allowlist resolved NOW.
     fn rejoin(
         &mut self,
         trusted: crate::network::TrustedPtp,

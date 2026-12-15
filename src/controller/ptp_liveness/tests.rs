@@ -1011,3 +1011,28 @@ fn the_membership_is_re_sent_every_minute_while_ptp_flows_235() {
     c.maybe_refresh_membership(t0 + Duration::from_secs(125));
     assert_eq!(n(), 1, "never while stale");
 }
+
+/// dsync#235 (review): a failed refresh is tried again after 5 s, never on every iteration and
+/// never only a whole period later (a failed join may have left the group dropped).
+#[test]
+fn a_failed_membership_refresh_is_tried_again_after_five_seconds_235() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut net = MockPtpNetwork::new();
+    let c2 = calls.clone();
+    net.expect_refresh_membership().returning(move || {
+        c2.fetch_add(1, Ordering::SeqCst);
+        Err(anyhow::anyhow!("join failed"))
+    });
+    let (mut c, _st) = controller(net);
+    let t0 = Instant::now();
+    c.ptp_liveness.membership = crate::ptp_rejoin::MembershipRefresh::new(t0);
+    let n = || calls.load(Ordering::SeqCst);
+    for ms_at in [60_000u64, 60_100, 62_000, 64_999] {
+        c.note_allowed_ptp_packet(t0 + ms(ms_at));
+        c.maybe_refresh_membership(t0 + ms(ms_at));
+    }
+    assert_eq!(n(), 1, "no tight retry");
+    c.note_allowed_ptp_packet(t0 + ms(65_000));
+    c.maybe_refresh_membership(t0 + ms(65_000));
+    assert_eq!(n(), 2, "retried after 5 s");
+}

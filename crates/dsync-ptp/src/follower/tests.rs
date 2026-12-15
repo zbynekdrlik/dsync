@@ -469,3 +469,66 @@ fn without_npcap_a_follower_on_a_real_interface_is_npcap_missing_136() {
         ),
     }
 }
+
+/// dsync#235: the follower thread's membership refresh: once a period while PTP flows, never
+/// while stale, a failure tried again after 5 s.
+#[test]
+fn the_follower_re_sends_the_membership_on_its_period_while_ptp_flows_235() {
+    struct Counting {
+        calls: u32,
+        fail: bool,
+    }
+    impl PtpNetwork for Counting {
+        #[allow(clippy::type_complexity)]
+        fn recv_packet(
+            &mut self,
+        ) -> Result<
+            Option<(
+                Vec<u8>,
+                usize,
+                std::time::SystemTime,
+                Option<std::net::Ipv4Addr>,
+            )>,
+        > {
+            Ok(None)
+        }
+        fn refresh_membership(&mut self) -> Result<()> {
+            self.calls += 1;
+            if self.fail {
+                Err(anyhow::anyhow!("join failed"))
+            } else {
+                Ok(())
+            }
+        }
+        fn rejoin(
+            &mut self,
+            _: crate::network::TrustedPtp,
+        ) -> Result<crate::network::RejoinOutcome> {
+            Err(anyhow::anyhow!("not used"))
+        }
+    }
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut net = Counting {
+        calls: 0,
+        fail: false,
+    };
+    let mut m = crate::ptp_rejoin::MembershipRefresh::new(t0);
+    for s in [30, 59] {
+        maintain_membership(&mut net, &mut m, at(s), at(s));
+    }
+    assert_eq!(net.calls, 0);
+    maintain_membership(&mut net, &mut m, at(60), at(60));
+    maintain_membership(&mut net, &mut m, at(61), at(61));
+    assert_eq!(net.calls, 1, "once a period");
+    // Stale (the last packet 11 s ago): never.
+    maintain_membership(&mut net, &mut m, at(110), at(121));
+    assert_eq!(net.calls, 1, "never while stale");
+    // Live again, and the refresh fails: tried again after 5 s, not every pass.
+    net.fail = true;
+    maintain_membership(&mut net, &mut m, at(130), at(130));
+    maintain_membership(&mut net, &mut m, at(134), at(134));
+    assert_eq!(net.calls, 2);
+    maintain_membership(&mut net, &mut m, at(135), at(135));
+    assert_eq!(net.calls, 3, "retried after 5 s");
+}

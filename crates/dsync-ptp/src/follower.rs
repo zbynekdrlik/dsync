@@ -366,18 +366,31 @@ fn run<N: PtpNetwork>(
                 Err(e) => warn!("[FOLLOWER] re-join attempt {} failed: {}", attempt, e),
             }
         }
-        let stale = now.saturating_duration_since(last_rx) > crate::ptp_rejoin::REJOIN_AFTER;
-        if membership.due(now, stale) {
-            if let Err(e) = network.refresh_membership() {
-                warn!(
-                    "[FOLLOWER] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
-                    crate::ptp_rejoin::MEMBERSHIP_REFRESH_EVERY.as_secs()
-                );
-            }
-        }
+        maintain_membership(&mut network, &mut membership, last_rx, now);
         publisher.publish(core.model());
         heartbeat.store(now_mono, Ordering::Release);
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// dsync#235 — one look at the membership refresh: due while PTP flows (an allowed time message
+/// within [`crate::ptp_rejoin::REJOIN_AFTER`] of `now`), a failure tried again 5 s later.
+fn maintain_membership<N: PtpNetwork>(
+    network: &mut N,
+    membership: &mut crate::ptp_rejoin::MembershipRefresh,
+    last_rx: Instant,
+    now: Instant,
+) {
+    let stale = now.saturating_duration_since(last_rx) > crate::ptp_rejoin::REJOIN_AFTER;
+    if !membership.due(now, stale) {
+        return;
+    }
+    if let Err(e) = network.refresh_membership() {
+        membership.failed(now);
+        warn!(
+            "[FOLLOWER] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
+            crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs()
+        );
     }
 }
 

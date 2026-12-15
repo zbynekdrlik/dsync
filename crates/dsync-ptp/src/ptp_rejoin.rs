@@ -203,6 +203,10 @@ impl RejoinStatus {
 /// lost report or two still refresh in time.
 pub const MEMBERSHIP_REFRESH_EVERY: Duration = Duration::from_secs(60);
 
+/// dsync#235 — a failed refresh is tried again after this (not a whole period): its drop may have
+/// succeeded and its join failed, leaving the group dropped.
+pub const MEMBERSHIP_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// The IGMP membership interval with the RFC defaults (robustness 2 × query interval 125 s +
 /// query response 10 s): how long a snooping switch keeps a membership it heard no report for.
 pub const IGMP_MEMBERSHIP_INTERVAL: Duration = Duration::from_secs(260);
@@ -238,8 +242,16 @@ impl MembershipRefresh {
         self.last = now;
     }
 
-    /// Whether a refresh is due at `now`; `true` records it as made (a failed refresh waits for the
-    /// next period, never a tight retry).
+    /// The refresh made at `now` failed: the next one is due [`MEMBERSHIP_RETRY_AFTER`] later
+    /// (never a tight retry, never a whole period).
+    pub fn failed(&mut self, now: Instant) {
+        self.last = now
+            .checked_sub(MEMBERSHIP_REFRESH_EVERY - MEMBERSHIP_RETRY_AFTER)
+            .unwrap_or(now);
+    }
+
+    /// Whether a refresh is due at `now`; `true` records it as made (a failure then calls
+    /// [`Self::failed`]).
     pub fn due(&mut self, now: Instant, stale: bool) -> bool {
         if stale || now.saturating_duration_since(self.last) < MEMBERSHIP_REFRESH_EVERY {
             return false;
@@ -268,6 +280,11 @@ mod tests {
         r.note_join(at(150));
         assert!(!r.due(at(209), false), "a re-join counts as a refresh");
         assert!(r.due(at(210), false));
+        r.failed(at(210));
+        assert!(!r.due(at(214), false), "a failure is tried again after 5 s");
+        assert!(r.due(at(215), false));
+        assert!(!r.due(at(274), false), "then on the period again");
+        assert!(r.due(at(275), false));
     }
 
     use super::*;

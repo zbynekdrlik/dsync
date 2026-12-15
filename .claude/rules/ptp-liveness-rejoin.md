@@ -142,7 +142,12 @@ offset `D` from its own NTP-stepped wall: 29.9.2026, −19.8 ms, every box stepp
 - `ptp_rejoin::MembershipRefresh`: every `MEMBERSHIP_REFRESH_EVERY` (60 s, a const assert
   keeps it ≤ a quarter of 260 s) while NOT stale. A re-join counts as one (`note_join`). The
   controller (`maybe_refresh_membership`, every loop iteration after the re-join) and the
-  follower thread both run it. A failure is a WARN and waits a period.
+  follower thread both run it. A failure is a WARN and is tried again after
+  `MEMBERSHIP_RETRY_AFTER` (5 s): its drop may have worked and its join not, so the group may be
+  dropped. The follower's look is the seam `follower::maintain_membership`.
+- **The cost:** each refresh is a LEAVE then a JOIN. A snooping switch with fast-leave may prune
+  the port between the two, so a Sync can be lost about once a minute. The phase lock does not
+  notice one window short a sample. It is far cheaper than the 10 s outage every 260 s.
 - **Limit:** another socket on the same host and interface holding the group keeps it joined
   through the drop, so no report is sent. The service on `eno1` and dlisten on `eno1.70` are
   separate interfaces. The real fix is a querier on the switch path.

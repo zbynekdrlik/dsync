@@ -129,6 +129,9 @@ pub struct FollowerCore {
     /// locked again yet: the model still reads `holdover` (bounded by
     /// [`RECOVERY_HOLDOVER_MAX_NS`]). `None` outside such a return.
     recovering_since_ns: Option<i64>,
+    /// dsync#235: the gate was locked when the current outage began (only a clock that was
+    /// usable before the outage is bridged on its return).
+    locked_at_outage: bool,
     prev_t1_ns: i64,
     window: Vec<Sample>,
     /// dsync#160: the window minima of the last ~10 s; their floor is the phase measurement.
@@ -176,6 +179,7 @@ impl FollowerCore {
             last_time_message_ns: started_ns,
             stale: false,
             recovering_since_ns: None,
+            locked_at_outage: false,
             prev_t1_ns: 0,
             window: Vec::with_capacity(WINDOW_SAMPLES),
             floor: DelayFloor::new(),
@@ -386,10 +390,15 @@ impl FollowerCore {
         self.last_time_message_ns = self.last_time_message_ns.max(mono_rx_ns);
         if self.stale {
             self.stale = false;
-            // dsync#235: the holdover continues until the gate locks again (the re-engaged core
-            // steers the same continuous line meanwhile).
-            self.recovering_since_ns = Some(mono_rx_ns);
-            info!("[FOLLOWER] PTP is back: holdover until the lock returns");
+            // dsync#235: a clock that was locked when the outage began stays in holdover until
+            // the gate locks again (the re-engaged core steers the line meanwhile; a re-anchor
+            // still moves `reanchors`).
+            if self.locked_at_outage {
+                self.recovering_since_ns = Some(mono_rx_ns);
+                info!("[FOLLOWER] PTP is back: holdover until the lock returns");
+            } else {
+                info!("[FOLLOWER] PTP is back: leaving holdover");
+            }
         }
     }
 
@@ -397,6 +406,10 @@ impl FollowerCore {
     /// frequency (not the last word with its P term), clear the lock (the service's offline edge).
     fn enter_holdover(&mut self, mono_now_ns: i64) {
         self.stale = true;
+        // dsync#235: an outage during a return's bridge keeps the bridge's verdict.
+        self.locked_at_outage =
+            self.gate.locked() || (self.locked_at_outage && self.recovering_since_ns.is_some());
+        self.recovering_since_ns = None;
         if self.core.anchor_ns().is_some() {
             self.holdovers = self.holdovers.saturating_add(1);
         }

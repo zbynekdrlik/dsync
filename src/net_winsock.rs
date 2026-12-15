@@ -594,9 +594,6 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
         Ok(())
     }
 
-    /// dsync#112 — the same socket re-create as the startup: on the interface that carries the
-    /// home address now, else on the default interface.
-    /// Never pinned, so the caller's `trusted` (dsync#215, a pinned list only) is not used.
     fn refresh_membership(&mut self) -> Result<()> {
         // dsync#235: both sockets drop the group first (one membership per interface), then
         // both add it again: Windows sends a fresh unsolicited report.
@@ -633,6 +630,9 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
         Ok(())
     }
 
+    /// dsync#112 — the same socket re-create as the startup: on the interface that carries the
+    /// home address now, else on the default interface.
+    /// Never pinned, so the caller's `trusted` (dsync#215, a pinned list only) is not used.
     fn rejoin(
         &mut self,
         _trusted: crate::traits::TrustedPtp,
