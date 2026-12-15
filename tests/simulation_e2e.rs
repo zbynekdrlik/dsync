@@ -176,6 +176,11 @@ impl PtpNetwork for StatefulNetwork {
         Ok(())
     }
 
+    /// dsync#235: the simulated network is always joined; nothing to re-send.
+    fn refresh_membership(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// dsync#112: the simulated grandmaster never goes quiet, so the controller never asks;
     /// the simulated network is always joined.
     fn rejoin(&mut self, _: TrustedPtp) -> Result<RejoinOutcome> {

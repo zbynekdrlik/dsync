@@ -35,6 +35,8 @@ const _: () = assert!(crate::ptp_rejoin::REJOIN_AFTER.as_secs() == PTP_TIMEOUT_S
 pub(super) struct PtpLiveness {
     /// When the next re-join of the current silence is due.
     pub(super) schedule: RejoinSchedule,
+    /// dsync#235: when the PTP group membership is re-sent while PTP flows.
+    pub(super) membership: crate::ptp_rejoin::MembershipRefresh,
     /// Allowed PTP packets of the last 10 s (`ptp_rx_pps`, `last_ptp_rx_age_s`).
     pub(super) rx: RxWindow,
     /// `/status.rejoin`.
@@ -192,6 +194,23 @@ where
 
     /// Every loop iteration: re-join the PTP multicast group when PTP is stale and the schedule
     /// says so. An error is logged, published and retried on the schedule; it is never fatal.
+    /// dsync#235 — every loop iteration: re-send the PTP group membership on its period while PTP
+    /// is live (no IGMP querier on the path = the switch forgets it after 260 s). A failure is a
+    /// WARN and waits for the next period; it never touches the clock.
+    pub(super) fn maybe_refresh_membership(&mut self, now: Instant) {
+        let stale = self.ptp_stale_at(now);
+        if !self.ptp_liveness.membership.due(now, stale) {
+            return;
+        }
+        match self.network.refresh_membership() {
+            Ok(()) => debug!("[NET] PTP group membership re-sent"),
+            Err(e) => warn!(
+                "[NET] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
+                crate::ptp_rejoin::MEMBERSHIP_REFRESH_EVERY.as_secs()
+            ),
+        }
+    }
+
     pub(super) fn maybe_rejoin_ptp(&mut self, now: Instant) {
         if !self.ptp_stale_at(now) {
             return;

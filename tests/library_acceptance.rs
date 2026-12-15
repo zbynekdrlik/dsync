@@ -131,6 +131,9 @@ impl PtpNetwork for ServiceNet {
             ip,
         )))
     }
+    fn refresh_membership(&mut self) -> Result<()> {
+        self.inner.refresh_membership()
+    }
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome> {
         self.inner.rejoin(trusted)
     }

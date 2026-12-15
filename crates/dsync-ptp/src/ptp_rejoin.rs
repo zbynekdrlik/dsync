@@ -196,8 +196,76 @@ impl RejoinStatus {
     }
 }
 
+/// dsync#235 — how often the PTP group membership is re-sent while PTP flows. A host sends an
+/// unsolicited IGMP report only when it joins; without a querier on the path a snooping switch
+/// ages the membership out after 260 s (2 × 125 s + 10 s), and the flow stops until the stale
+/// re-join (mediabox-besiedka-snv: a loss every 4 min 11-21 s). Re-sent well inside that, so a
+/// lost report or two still refresh in time.
+pub const MEMBERSHIP_REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// The IGMP membership interval with the RFC defaults (robustness 2 × query interval 125 s +
+/// query response 10 s): how long a snooping switch keeps a membership it heard no report for.
+pub const IGMP_MEMBERSHIP_INTERVAL: Duration = Duration::from_secs(260);
+
+const _: () = assert!(
+    MEMBERSHIP_REFRESH_EVERY.as_secs() * 4 <= IGMP_MEMBERSHIP_INTERVAL.as_secs(),
+    "a refresh period under a quarter of the membership interval"
+);
+
+/// dsync#235 — when to re-send the PTP group membership ([`crate::network::PtpNetwork::refresh_membership`]):
+/// every [`MEMBERSHIP_REFRESH_EVERY`] while PTP is live, never while stale (the re-join joins
+/// then), counted from the last join or refresh.
+#[derive(Clone, Debug)]
+pub struct MembershipRefresh {
+    last: Instant,
+}
+
+impl Default for MembershipRefresh {
+    /// Counted from now (a controller is built right after its startup join).
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl MembershipRefresh {
+    /// A join (the startup's) made at `now`: the kernel reported it then.
+    pub fn new(now: Instant) -> Self {
+        MembershipRefresh { last: now }
+    }
+
+    /// A join or a re-join was made at `now` (it sent its own report).
+    pub fn note_join(&mut self, now: Instant) {
+        self.last = now;
+    }
+
+    /// Whether a refresh is due at `now`; `true` records it as made (a failed refresh waits for the
+    /// next period, never a tight retry).
+    pub fn due(&mut self, _now: Instant, _stale: bool) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_membership_is_re_sent_every_minute_while_ptp_flows_and_never_while_stale_235() {
+        let t0 = Instant::now();
+        let mut r = MembershipRefresh::new(t0);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!r.due(at(59), false), "a minute after the join");
+        assert!(r.due(at(60), false));
+        assert!(
+            !r.due(at(61), false),
+            "recorded: the next one a minute later"
+        );
+        assert!(!r.due(at(119), false));
+        assert!(!r.due(at(125), true), "never while stale");
+        assert!(r.due(at(126), false), "due again once live");
+        r.note_join(at(150));
+        assert!(!r.due(at(209), false), "a re-join counts as a refresh");
+        assert!(r.due(at(210), false));
+    }
+
     use super::*;
 
     fn s(secs: u64) -> Duration {

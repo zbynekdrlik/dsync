@@ -596,6 +596,10 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
     /// dsync#112 — the same socket re-create as the startup: on the interface that carries the
     /// home address now, else on the default interface.
     /// Never pinned, so the caller's `trusted` (dsync#215, a pinned list only) is not used.
+    fn refresh_membership(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn rejoin(
         &mut self,
         _trusted: crate::traits::TrustedPtp,

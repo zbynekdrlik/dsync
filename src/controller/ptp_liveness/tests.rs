@@ -981,3 +981,33 @@ fn an_unpinned_node_publishes_no_subnet_verdict_226() {
     c.check_gm_subnet(Instant::now());
     assert_eq!(st.read().expect("status").gm_on_pinned_subnet, None);
 }
+
+/// dsync#235: while PTP flows the membership is re-sent every minute (no querier = the switch
+/// forgets it in 260 s); never while stale, where the re-join joins.
+#[test]
+fn the_membership_is_re_sent_every_minute_while_ptp_flows_235() {
+    let refreshes = Arc::new(AtomicU32::new(0));
+    let mut net = MockPtpNetwork::new();
+    let r = refreshes.clone();
+    net.expect_refresh_membership().returning(move || {
+        r.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let (mut c, _st) = controller(net);
+    let t0 = Instant::now();
+    c.ptp_liveness.membership = crate::ptp_rejoin::MembershipRefresh::new(t0);
+    let n = || refreshes.load(Ordering::SeqCst);
+    for s in [1, 30, 59] {
+        c.note_allowed_ptp_packet(t0 + Duration::from_secs(s));
+        c.maybe_refresh_membership(t0 + Duration::from_secs(s));
+    }
+    assert_eq!(n(), 0, "not within the first minute");
+    c.note_allowed_ptp_packet(t0 + Duration::from_secs(60));
+    c.maybe_refresh_membership(t0 + Duration::from_secs(60));
+    assert_eq!(n(), 1, "re-sent at a minute");
+    c.maybe_refresh_membership(t0 + Duration::from_secs(61));
+    assert_eq!(n(), 1);
+    // PTP stale from 70 s on: nothing re-sent (the re-join joins).
+    c.maybe_refresh_membership(t0 + Duration::from_secs(125));
+    assert_eq!(n(), 1, "never while stale");
+}

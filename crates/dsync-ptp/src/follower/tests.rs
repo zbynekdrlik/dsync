@@ -149,6 +149,9 @@ fn a_reader_handle_answers_nothing_before_the_anchor() {
         > {
             Ok(None)
         }
+        fn refresh_membership(&mut self) -> Result<()> {
+            Ok(())
+        }
         fn rejoin(
             &mut self,
             _: crate::network::TrustedPtp,
@@ -186,6 +189,9 @@ impl PtpNetwork for Script {
             let ts = std::time::UNIX_EPOCH + Duration::from_nanos(wall_ns as u64);
             (data, len, ts, None)
         }))
+    }
+    fn refresh_membership(&mut self) -> Result<()> {
+        Ok(())
     }
     fn rejoin(&mut self, _: crate::network::TrustedPtp) -> Result<crate::network::RejoinOutcome> {
         Err(anyhow::anyhow!("scripted"))

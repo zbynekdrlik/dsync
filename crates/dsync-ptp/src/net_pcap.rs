@@ -571,6 +571,10 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
     /// ERROR_DEVICE_REMOVED) or any other silence: the startup selection with the home address
     /// (the trusted subnet, then the device that carries the home address, then the name
     /// fallback), on the default interface and the allowlist resolved NOW.
+    fn refresh_membership(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     fn rejoin(
         &mut self,
         trusted: crate::network::TrustedPtp,

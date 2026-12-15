@@ -67,4 +67,13 @@ pub trait PtpNetwork {
     /// join; a pinned LIST stays on the joined listed NIC only while it is
     /// [`TrustedPtp::Flowing`] (`net::rejoin_order`). Unpinned and single-pin re-joins ignore it.
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome>;
+
+    /// dsync#235 — re-send the PTP group membership on the current join: drop the group on every
+    /// socket of the join, then add it again on the same interface, so the kernel sends a fresh
+    /// unsolicited report (no querier on the path = a snooping switch ages the membership out
+    /// after 260 s). Called every [`crate::ptp_rejoin::MEMBERSHIP_REFRESH_EVERY`] while PTP flows;
+    /// never touches the clock. No open path: `Ok(())`, nothing to refresh. When another socket on
+    /// the host holds the group on the same interface, the kernel sends no report (the group never
+    /// leaves): only a querier helps then.
+    fn refresh_membership(&mut self) -> Result<()>;
 }
