@@ -34,9 +34,10 @@ pub const NEVER_SWITCHED_OFF: &str = "dsync is the clock: never switched off";
 /// server's (`crate::time_server::STATUS_STALE_AFTER`).
 pub const LOOP_STALE_AFTER: Duration = crate::time_server::STATUS_STALE_AFTER;
 
-/// A sync loop that has not run this long after the HTTP server started never will on its own
-/// (a startup that failed and returned, or a wait that never ends): `bad`, not "starting". A
-/// cold boot runs the loop within seconds; a pinned interface waits up to its own alarm.
+/// A sync loop that has not run this long after the HTTP server started is `bad`, not
+/// "starting": the clock is not disciplined. A cold boot runs the loop within seconds; past this
+/// the start failed and returned, or it still waits (a pinned interface that is missing waits
+/// without a bound, and the box keeps no PTP time meanwhile).
 pub const NOT_STARTED_BAD_AFTER: Duration = Duration::from_secs(120);
 
 /// The service's own judgement of itself.
@@ -88,7 +89,8 @@ pub fn judge(status: &SyncStatus, loop_state: LoopState) -> (Health, Vec<String>
     match loop_state {
         LoopState::Running => {}
         LoopState::NotStarted { since } if since > NOT_STARTED_BAD_AFTER => bad.push(format!(
-            "the sync loop never started: {} s since the daemon started",
+            "the sync loop has not started {} s after the daemon (a failed start, or still \
+             waiting, e.g. for the pinned interface)",
             since.as_secs()
         )),
         LoopState::NotStarted { .. } => {

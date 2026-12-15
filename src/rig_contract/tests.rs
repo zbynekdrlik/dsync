@@ -374,7 +374,11 @@ fn a_loop_that_never_starts_turns_bad_after_the_bound_233() {
     assert_eq!(h, Health::Bad);
     assert_eq!(
         p,
-        vec!["the sync loop never started: 121 s since the daemon started".to_string()]
+        vec![
+            "the sync loop has not started 121 s after the daemon (a failed start, or still \
+             waiting, e.g. for the pinned interface)"
+                .to_string()
+        ]
     );
 }
 

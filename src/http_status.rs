@@ -234,7 +234,6 @@ fn handle_connection(
     usage: Option<&UsageStore>,
     contract: Option<&ContractSource>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 1024];
     let n = read_request_head(&mut stream, &mut buf);
 
@@ -470,18 +469,34 @@ fn handle_usage_post(
     }
 }
 
-/// Read until the request head is complete (the blank line after the headers), the buffer is
-/// full, the peer closes or the read timeout passes (dsync#233 review: a request line split across
-/// packets must still route, or `GET /api/config` would get the status with 200). A request whose
-/// first packet already holds the head is read exactly as before (one read).
+/// The whole request head must arrive within this (one deadline, not per read: a client
+/// dripping a byte at a time must not hold a connection slot for minutes).
+const REQUEST_HEAD_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Read until the request head is complete (the blank line after the headers, `\r\n\r\n` or a
+/// bare `\n\n`), the buffer is full, the peer closes or [`REQUEST_HEAD_DEADLINE`] passes
+/// (dsync#233 review: a request line split across packets must still route, or `GET /api/config`
+/// would get the status with 200). A request whose first packet already holds the head is read
+/// exactly as before (one read).
 fn read_request_head(stream: &mut TcpStream, buf: &mut [u8]) -> usize {
+    let deadline = std::time::Instant::now() + REQUEST_HEAD_DEADLINE;
     let mut n = 0;
     while n < buf.len() {
+        let Some(left) = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
+        if stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
         match stream.read(&mut buf[n..]) {
             Ok(0) | Err(_) => break,
             Ok(k) => n += k,
         }
-        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+        let head = &buf[..n];
+        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.windows(2).any(|w| w == b"\n\n") {
             break;
         }
     }
@@ -1157,5 +1172,50 @@ mod tests {
         conn.read_to_end(&mut response).unwrap();
         let response = String::from_utf8(response).unwrap();
         assert!(response.starts_with("HTTP/1.1 404 Not Found"), "{response}");
+    }
+
+    #[test]
+    fn a_client_dripping_its_request_is_cut_at_the_head_deadline_233() {
+        let (port, _dir) = contract_server(None, None);
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        conn.set_nodelay(true).unwrap();
+        let start = std::time::Instant::now();
+        // One byte every 300 ms, never ending the head: the server must answer (as an unrouted
+        // request) by the 2 s head deadline, not wait 2 s per byte.
+        let writer = thread::spawn({
+            let mut w = conn.try_clone().unwrap();
+            move || {
+                for b in b"GET /statusxxxxxxxxxxxxxxxxxxxx" {
+                    if w.write_all(&[*b]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+        });
+        let mut response = Vec::new();
+        let _ = conn.read_to_end(&mut response);
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_millis(3500),
+            "answered after {took:?}"
+        );
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn a_head_ended_by_bare_newlines_is_answered_at_once_233() {
+        let (port, _dir) = contract_server(None, None);
+        let start = std::time::Instant::now();
+        let (h, _) = exchange(port, b"GET /api/schema HTTP/1.1\nConnection: close\n\n");
+        assert!(h.starts_with("HTTP/1.1 404"), "{h}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }
