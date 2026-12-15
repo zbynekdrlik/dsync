@@ -240,8 +240,12 @@ impl MembershipRefresh {
 
     /// Whether a refresh is due at `now`; `true` records it as made (a failed refresh waits for the
     /// next period, never a tight retry).
-    pub fn due(&mut self, _now: Instant, _stale: bool) -> bool {
-        false
+    pub fn due(&mut self, now: Instant, stale: bool) -> bool {
+        if stale || now.saturating_duration_since(self.last) < MEMBERSHIP_REFRESH_EVERY {
+            return false;
+        }
+        self.last = now;
+        true
     }
 }
 

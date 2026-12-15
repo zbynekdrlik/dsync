@@ -474,6 +474,35 @@ fn is_ip_bindable(ip: Ipv4Addr) -> bool {
     socket.bind(&addr.into()).is_ok()
 }
 
+/// The PTPv1 multicast group (224.0.1.129).
+pub const PTP_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 129);
+
+/// dsync#235 — re-send the PTP group membership of `sockets` on `interface_ip`: drop the group on
+/// EVERY socket first (the kernel keeps one membership per interface with a user count; it leaves
+/// only when the count reaches 0), then add it on each again, so the kernel sends a fresh
+/// unsolicited report. A socket that was not joined (a leave error) is still joined. The first
+/// join error is returned after every socket was tried.
+pub fn refresh_group(sockets: &[&UdpSocket], interface_ip: Ipv4Addr) -> Result<()> {
+    for s in sockets {
+        let _ = s.leave_multicast_v4(&PTP_GROUP, &interface_ip);
+    }
+    let mut first_err = None;
+    for s in sockets {
+        if let Err(e) = s.join_multicast_v4(&PTP_GROUP, &interface_ip) {
+            first_err.get_or_insert(e);
+        }
+    }
+    match first_err {
+        None => Ok(()),
+        Some(e) => Err(anyhow::anyhow!(
+            "joining {} on {} again: {}",
+            PTP_GROUP,
+            interface_ip,
+            e
+        )),
+    }
+}
+
 pub fn create_multicast_socket(port: u16, interface_ip: Ipv4Addr) -> Result<UdpSocket> {
     // Standard UDP socket creation for TX (Transmission) or legacy RX
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -1037,5 +1066,46 @@ mod tests {
         };
         assert_eq!(heard(&on_lo), ["lo"], "the receiver joined on lo");
         assert_eq!(heard(&on_nic), ["nic"], "the receiver joined on the NIC");
+    }
+
+    /// dsync#235: a refresh leaves both sockets of a join joined to the group (a second plain
+    /// join fails: the membership is there) and receiving it; a socket that was not joined is
+    /// joined by it.
+    #[test]
+    fn a_refresh_leaves_every_socket_joined_and_receiving_235() {
+        let port = UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.local_addr())
+            .expect("a free port")
+            .port();
+        let a = create_multicast_socket(port, Ipv4Addr::LOCALHOST).expect("joined on lo");
+        let b = create_multicast_socket(port, Ipv4Addr::LOCALHOST).expect("joined on lo");
+        refresh_group(&[&a, &b], Ipv4Addr::LOCALHOST).expect("refreshed");
+        for s in [&a, &b] {
+            assert!(
+                s.join_multicast_v4(&PTP_GROUP, &Ipv4Addr::LOCALHOST)
+                    .is_err(),
+                "still joined after the refresh"
+            );
+        }
+        let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("sender");
+        sender.set_multicast_loop_v4(true).expect("loop");
+        sender.set_multicast_ttl_v4(0).expect("ttl 0");
+        socket2::SockRef::from(&sender)
+            .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
+            .expect("multicast if");
+        sender
+            .send_to(b"sync", SocketAddrV4::new(PTP_GROUP, port))
+            .expect("send");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for s in [&a, &b] {
+            let mut buf = [0u8; 8];
+            assert_eq!(s.recv(&mut buf).expect("the group still arrives"), 4);
+        }
+        // A socket that is not a member: the refresh joins it.
+        let c = UdpSocket::bind("0.0.0.0:0").expect("plain socket");
+        refresh_group(&[&c], Ipv4Addr::LOCALHOST).expect("joined");
+        assert!(c
+            .join_multicast_v4(&PTP_GROUP, &Ipv4Addr::LOCALHOST)
+            .is_err());
     }
 }

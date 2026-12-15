@@ -341,6 +341,8 @@ fn run<N: PtpNetwork>(
     let mut rx = Receiver::new();
     let mut schedule = RejoinSchedule::new();
     let mut last_rx = Instant::now();
+    // dsync#235: the membership re-sent on its period while PTP flows.
+    let mut membership = crate::ptp_rejoin::MembershipRefresh::new(last_rx);
     while !stop.load(Ordering::Relaxed) {
         if rx.pass(&mut network, &mut core, &mut mono::read_time_base) {
             last_rx = Instant::now();
@@ -354,11 +356,23 @@ fn run<N: PtpNetwork>(
             // dsync#215: stale = no allowed time message (the core's allowlist), so the
             // trusted grandmaster is silent on this join.
             match network.rejoin(crate::network::TrustedPtp::Silent) {
-                Ok(outcome) => info!(
-                    "[FOLLOWER] re-joined the PTP group on {} ({}), attempt {}",
-                    outcome.iface, outcome.ip, attempt
-                ),
+                Ok(outcome) => {
+                    membership.note_join(now);
+                    info!(
+                        "[FOLLOWER] re-joined the PTP group on {} ({}), attempt {}",
+                        outcome.iface, outcome.ip, attempt
+                    )
+                }
                 Err(e) => warn!("[FOLLOWER] re-join attempt {} failed: {}", attempt, e),
+            }
+        }
+        let stale = now.saturating_duration_since(last_rx) > crate::ptp_rejoin::REJOIN_AFTER;
+        if membership.due(now, stale) {
+            if let Err(e) = network.refresh_membership() {
+                warn!(
+                    "[FOLLOWER] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
+                    crate::ptp_rejoin::MEMBERSHIP_REFRESH_EVERY.as_secs()
+                );
             }
         }
         publisher.publish(core.model());

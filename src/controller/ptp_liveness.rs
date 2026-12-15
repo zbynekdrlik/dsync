@@ -312,6 +312,8 @@ where
     /// A successful re-join (#112, #191): logged, recorded in `/status.rejoin`, the joined
     /// interface published, and the fallback socket joined again on it (#129).
     fn note_rejoined(&mut self, outcome: &crate::traits::RejoinOutcome, epoch_s: u64) {
+        // dsync#235: the join just sent its own report.
+        self.ptp_liveness.membership.note_join(Instant::now());
         info!(
             "[NET] PTP multicast re-joined on {} ({}){}",
             outcome.iface,

@@ -188,7 +188,12 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
     }
 
     fn refresh_membership(&mut self) -> Result<()> {
-        Ok(())
+        let Some(joined) = self.joined.as_ref() else {
+            return Ok(());
+        };
+        // dsync#235: both sockets leave first, or the kernel's count stays above 0 and no
+        // report goes out.
+        net::refresh_group(&[&joined.event, &joined.general], joined.ip)
     }
 
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome> {
