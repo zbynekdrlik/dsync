@@ -202,13 +202,20 @@ where
             return;
         }
         match self.network.refresh_membership() {
-            Ok(()) => debug!("[NET] PTP group membership re-sent"),
+            Ok(()) => {
+                if self.ptp_liveness.membership.succeeded() {
+                    info!("[NET] PTP group membership re-sent again");
+                } else {
+                    debug!("[NET] PTP group membership re-sent");
+                }
+            }
             Err(e) => {
-                self.ptp_liveness.membership.failed(now);
-                warn!(
-                    "[NET] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
-                    crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs()
-                )
+                let retry = crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs();
+                if self.ptp_liveness.membership.failed(now) {
+                    warn!("[NET] re-sending the PTP group membership failed: {e:#} (tried again every {retry}s)");
+                } else {
+                    debug!("[NET] re-sending the PTP group membership failed again: {e:#}");
+                }
             }
         }
     }

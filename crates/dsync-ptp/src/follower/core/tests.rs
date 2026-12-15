@@ -1587,6 +1587,7 @@ fn an_outage_before_the_first_lock_is_not_bridged_235() {
     let mut world = mbc_world(SEEDS[3]);
     let mut core = new_core(&world);
     while !core.model().anchored {
+        assert!(world.t < 60_000_000_000, "no anchor within 60 s");
         world.tick(&mut [&mut core]);
     }
     assert!(!core.model().locked);

@@ -385,12 +385,20 @@ fn maintain_membership<N: PtpNetwork>(
     if !membership.due(now, stale) {
         return;
     }
-    if let Err(e) = network.refresh_membership() {
-        membership.failed(now);
-        warn!(
-            "[FOLLOWER] re-sending the PTP group membership failed: {e:#} (tried again in {}s)",
-            crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs()
-        );
+    match network.refresh_membership() {
+        Ok(()) => {
+            if membership.succeeded() {
+                info!("[FOLLOWER] PTP group membership re-sent again");
+            }
+        }
+        Err(e) => {
+            let retry = crate::ptp_rejoin::MEMBERSHIP_RETRY_AFTER.as_secs();
+            if membership.failed(now) {
+                warn!("[FOLLOWER] re-sending the PTP group membership failed: {e:#} (tried again every {retry}s)");
+            } else {
+                debug!("[FOLLOWER] re-sending the PTP group membership failed again: {e:#}");
+            }
+        }
     }
 }
 

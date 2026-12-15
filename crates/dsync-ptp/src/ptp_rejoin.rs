@@ -222,6 +222,8 @@ const _: () = assert!(
 #[derive(Clone, Debug)]
 pub struct MembershipRefresh {
     last: Instant,
+    /// The last refresh failed (one WARN per failure streak, never one per retry).
+    failing: bool,
 }
 
 impl Default for MembershipRefresh {
@@ -234,7 +236,10 @@ impl Default for MembershipRefresh {
 impl MembershipRefresh {
     /// A join (the startup's) made at `now`: the kernel reported it then.
     pub fn new(now: Instant) -> Self {
-        MembershipRefresh { last: now }
+        MembershipRefresh {
+            last: now,
+            failing: false,
+        }
     }
 
     /// A join or a re-join was made at `now` (it sent its own report).
@@ -244,10 +249,18 @@ impl MembershipRefresh {
 
     /// The refresh made at `now` failed: the next one is due [`MEMBERSHIP_RETRY_AFTER`] later
     /// (never a tight retry, never a whole period).
-    pub fn failed(&mut self, now: Instant) {
+    /// Returns `true` for the first failure of a streak (the caller WARNs once, then logs the
+    /// retries at debug).
+    pub fn failed(&mut self, now: Instant) -> bool {
         self.last = now
             .checked_sub(MEMBERSHIP_REFRESH_EVERY - MEMBERSHIP_RETRY_AFTER)
             .unwrap_or(now);
+        !std::mem::replace(&mut self.failing, true)
+    }
+
+    /// The refresh worked; returns `true` when it ends a failure streak.
+    pub fn succeeded(&mut self) -> bool {
+        std::mem::replace(&mut self.failing, false)
     }
 
     /// Whether a refresh is due at `now`; `true` records it as made (a failure then calls
@@ -280,11 +293,15 @@ mod tests {
         r.note_join(at(150));
         assert!(!r.due(at(209), false), "a re-join counts as a refresh");
         assert!(r.due(at(210), false));
-        r.failed(at(210));
+        assert!(r.failed(at(210)), "the first failure of a streak");
         assert!(!r.due(at(214), false), "a failure is tried again after 5 s");
         assert!(r.due(at(215), false));
-        assert!(!r.due(at(274), false), "then on the period again");
-        assert!(r.due(at(275), false));
+        assert!(!r.failed(at(215)), "a retry's failure: no second WARN");
+        assert!(r.due(at(220), false));
+        assert!(r.succeeded(), "the streak ends");
+        assert!(!r.succeeded());
+        assert!(!r.due(at(279), false), "then on the period again");
+        assert!(r.due(at(280), false));
     }
 
     use super::*;
