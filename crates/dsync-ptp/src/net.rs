@@ -1087,19 +1087,25 @@ mod tests {
                 "still joined after the refresh"
             );
         }
-        let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("sender");
-        sender.set_multicast_loop_v4(true).expect("loop");
-        sender.set_multicast_ttl_v4(0).expect("ttl 0");
-        socket2::SockRef::from(&sender)
-            .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
-            .expect("multicast if");
-        sender
-            .send_to(b"sync", SocketAddrV4::new(PTP_GROUP, port))
-            .expect("send");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        for s in [&a, &b] {
-            let mut buf = [0u8; 8];
-            assert_eq!(s.recv(&mut buf).expect("the group still arrives"), 4);
+        // The delivery check needs multicast on `lo`, which Windows does not loop back on
+        // 127.0.0.1 (CI: WouldBlock); the membership checks above and below run everywhere.
+        #[cfg(target_os = "linux")]
+        {
+            let sender =
+                UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("sender");
+            sender.set_multicast_loop_v4(true).expect("loop");
+            sender.set_multicast_ttl_v4(0).expect("ttl 0");
+            socket2::SockRef::from(&sender)
+                .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
+                .expect("multicast if");
+            sender
+                .send_to(b"sync", SocketAddrV4::new(PTP_GROUP, port))
+                .expect("send");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for s in [&a, &b] {
+                let mut buf = [0u8; 8];
+                assert_eq!(s.recv(&mut buf).expect("the group still arrives"), 4);
+            }
         }
         // A socket that is not a member: the refresh joins it.
         let c = UdpSocket::bind("0.0.0.0:0").expect("plain socket");
