@@ -152,6 +152,9 @@ on either platform skips `publish` — no release with a missing asset).
   multicasts its line on 239.255.77.1:31910 ONLY when no PTP leader exists, steps down on the first
   PTP message; the receive thread, the source line `wall − D`, the liveness split) →
   `.claude/rules/fallback-time-source.md` (auto-loads on `src/fallback/**` / `src/controller/fallback*`)
+- The :8898 HTTP server + dcontroller's rig-service contract (#233: `/status` bytes unchanged,
+  `/api/status` envelope, health from the heartbeat, raw `machine` config, one head deadline) →
+  `.claude/rules/http-status-contract.md` (auto-loads on its `paths:`)
 - DSCP marking of timesync sockets (#52 — which sockets are markable per platform: Linux ntp_server
   reply YES, Linux rsntp client NO handle, Windows filters IP_TOS; the `dscp<<2` TOS-byte math;
   fail-open; socket2 0.5.10 set_tos) → `.claude/rules/dscp-marking.md` (auto-loads on its `paths:`)
