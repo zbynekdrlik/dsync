@@ -388,6 +388,7 @@ fn run_sync_loop(
     ntp_server_config: NtpServerConfig,
     http_status_config: HttpStatusConfig,
     config_state: ConfigState,
+    machine_config: Option<dsync::rig_contract::MachineConfig>,
 ) -> Result<()> {
     // Notify systemd (Linux) that we are starting
     #[cfg(unix)]
@@ -420,6 +421,9 @@ fn run_sync_loop(
     // dsync#126: its `POST /date/step` route (loopback only) reaches the sync loop over this
     // channel; the controller answers it below.
     let (date_step_tx, date_step_rx) = date_step_trigger::channel();
+    // dsync#233: the sync loop's heartbeat, shared with the HTTP thread (a stopped loop is
+    // `bad` in `/api/status`).
+    let loop_heartbeat = Arc::new(sync_loop::LoopHeartbeat::new());
     if http_status_config.enabled {
         info!(
             "[HTTP-Status] Enabled — starting on port {}",
@@ -433,6 +437,13 @@ fn run_sync_loop(
             Some(std::sync::Arc::new(dsync::ui_usage::UsageStore::load(
                 Some(state_dir().ui_usage_path()),
             ))),
+            // dsync#233: the rig-service contract on `GET /api/status`.
+            Some(Arc::new(http_status::ContractSource {
+                run_id: dsync::rig_contract::new_run_id(),
+                heartbeat: Some(loop_heartbeat.clone()),
+                machine: machine_config,
+                identity_file: std::path::PathBuf::from(dsync::rig_contract::MEDIABOX_MACHINE_FILE),
+            })),
         );
     } else {
         info!("[HTTP-Status] Disabled by config");
@@ -646,55 +657,63 @@ fn run_sync_loop(
     let loop_status = controller.get_status_shared();
 
     // dsync#136: the loop itself lives in the library (`sync_loop::run`), where it is tested.
-    sync_loop::run(time_server, loop_status, running.clone(), || {
-        if last_log.elapsed() >= Duration::from_secs(10) {
-            controller.tick_status();
+    sync_loop::run_with_heartbeat(
+        time_server,
+        loop_status,
+        running.clone(),
+        loop_heartbeat,
+        || {
+            if last_log.elapsed() >= Duration::from_secs(10) {
+                controller.tick_status();
 
-            // Update systemd status with latest metrics
-            #[cfg(unix)]
-            {
-                let s = controller.get_status_shared();
-                if let Ok(status) = s.read() {
-                    let status_str = if status.settled {
-                        format!(
-                            "v{} | Locked | Offset: {:.3} µs",
-                            env!("CARGO_PKG_VERSION"),
-                            status.offset_ns as f64 / 1000.0
-                        )
-                    } else if status.mode == "NTP-only" {
-                        // dsync#112: no allowed PTP packet for 10 s; the loop re-joins.
-                        let last = match status.last_ptp_rx_age_s {
-                            Some(age) => format!("last {}s ago", age),
-                            None => "none since start".to_string(),
+                // Update systemd status with latest metrics
+                #[cfg(unix)]
+                {
+                    let s = controller.get_status_shared();
+                    if let Ok(status) = s.read() {
+                        let status_str = if status.settled {
+                            format!(
+                                "v{} | Locked | Offset: {:.3} µs",
+                                env!("CARGO_PKG_VERSION"),
+                                status.offset_ns as f64 / 1000.0
+                            )
+                        } else if status.mode == "NTP-only" {
+                            // dsync#112: no allowed PTP packet for 10 s; the loop re-joins.
+                            let last = match status.last_ptp_rx_age_s {
+                                Some(age) => format!("last {}s ago", age),
+                                None => "none since start".to_string(),
+                            };
+                            format!(
+                                "v{} | No PTP packets ({}) | NTP-only, re-joining",
+                                env!("CARGO_PKG_VERSION"),
+                                last
+                            )
+                        } else {
+                            format!("v{} | Settling...", env!("CARGO_PKG_VERSION"))
                         };
-                        format!(
-                            "v{} | No PTP packets ({}) | NTP-only, re-joining",
-                            env!("CARGO_PKG_VERSION"),
-                            last
-                        )
-                    } else {
-                        format!("v{} | Settling...", env!("CARGO_PKG_VERSION"))
+                        let _ = sd_notify::notify(
+                            false,
+                            &[sd_notify::NotifyState::Status(&status_str)],
+                        );
                     };
-                    let _ =
-                        sd_notify::notify(false, &[sd_notify::NotifyState::Status(&status_str)]);
-                };
+                }
+
+                last_log = Instant::now();
             }
 
-            last_log = Instant::now();
-        }
+            if let Err(e) = controller.process_loop_iteration() {
+                warn!("Error in loop: {}", e);
+            }
 
-        if let Err(e) = controller.process_loop_iteration() {
-            warn!("Error in loop: {}", e);
-        }
-
-        if !ready_gate.sent() {
-            poll_ready(
-                &mut ready_gate,
-                controller.wall_placement(),
-                "PTP Loop Running",
-            );
-        }
-    });
+            if !ready_gate.sent() {
+                poll_ready(
+                    &mut ready_gate,
+                    controller.wall_placement(),
+                    "PTP Loop Running",
+                );
+            }
+        },
+    );
 
     info!("Sync Loop Exiting.");
     // dsync#142: keep the learned frequency for the next start (only when LOCKED).
@@ -770,6 +789,7 @@ fn my_service_main(_arguments: Vec<OsString>) {
             config.ntp_server_mode,
             config.http_status,
             config_state,
+            config.machine,
         ) {
             error!("Service loop failed: {}", e);
         }
@@ -905,6 +925,7 @@ fn main() -> Result<()> {
         config.ntp_server_mode,
         config.http_status,
         config_state,
+        config.machine,
     )
 }
 

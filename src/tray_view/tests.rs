@@ -940,6 +940,7 @@ fn a_tray_click_reaches_the_daemons_usage_summary_228() {
         addr.port(),
         None,
         Some(store.clone()),
+        None,
     );
     thread::sleep(Duration::from_millis(100));
     assert_eq!(

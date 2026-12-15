@@ -18,7 +18,9 @@ use crate::date_step_trigger::{
     self, DateStepOutcome, DateStepRequest, Route, StepAnswer, DATE_STEP_REPLY_TIMEOUT,
     DATE_STEP_TAKEN_TIMEOUT,
 };
+use crate::rig_contract::{self, ApiRoute, ContractContext, LoopState, MachineConfig};
 use crate::status::SyncStatus;
+use crate::sync_loop::LoopHeartbeat;
 use crate::ui_usage::{self, UsageRoute, UsageStore};
 use log::{error, info, warn};
 use std::io::{Read, Write};
@@ -35,6 +37,44 @@ pub type DateStepSender = Option<mpsc::Sender<DateStepRequest>>;
 
 /// dsync#228 — where a `POST /ui-usage` is kept (`None`: the usage routes answer 503).
 pub type UsageBook = Option<Arc<UsageStore>>;
+
+/// dsync#233 — what `GET /api/status` (the rig-service contract) needs beyond the status
+/// snapshot. `None`: the contract routes still answer, judging the loop as running and naming
+/// no machine.
+pub type Contract = Option<Arc<ContractSource>>;
+
+/// dsync#233 — the process's run id, the sync loop's heartbeat (a stopped loop is `bad`), and
+/// where the machine identity comes from (the mediabox file, else `machine` in `config.json`).
+#[derive(Debug)]
+pub struct ContractSource {
+    pub run_id: String,
+    pub heartbeat: Option<Arc<LoopHeartbeat>>,
+    pub machine: Option<MachineConfig>,
+    pub identity_file: std::path::PathBuf,
+}
+
+impl ContractSource {
+    /// The context for one request: the loop state now, the machine read now (the identity
+    /// file is < 1 KB, the interface list one OS call: bounded work on this connection's thread).
+    fn context(&self) -> ContractContext {
+        let loop_state = match &self.heartbeat {
+            Some(h) => LoopState::from_age(h.age_since_first_beat()),
+            None => LoopState::Running,
+        };
+        let identity = rig_contract::read_identity_file(&self.identity_file);
+        let (machine, machine_problem) = rig_contract::resolve_machine(
+            identity.as_deref(),
+            self.machine.as_ref(),
+            &rig_contract::local_ipv4(),
+        );
+        ContractContext {
+            run_id: self.run_id.clone(),
+            loop_state,
+            machine,
+            machine_problem,
+        }
+    }
+}
 
 /// Hard cap on concurrent in-flight connections. This is a read-only monitoring
 /// endpoint on a trusted LAN, not a public service — the cap exists purely to bound
@@ -54,12 +94,13 @@ pub fn start_http_status_server(
     port: u16,
     date_step: DateStepSender,
     usage: UsageBook,
+    contract: Contract,
 ) {
     let bind_addr = format!("0.0.0.0:{}", port);
     match TcpListener::bind(&bind_addr) {
         Ok(listener) => {
             info!("[HTTP-Status] Listening on {}", bind_addr);
-            spawn_accept_loop(listener, status, date_step, usage);
+            spawn_accept_loop(listener, status, date_step, usage, contract);
         }
         Err(e) => {
             error!(
@@ -111,6 +152,7 @@ fn spawn_accept_loop(
     status: Arc<RwLock<SyncStatus>>,
     date_step: DateStepSender,
     usage: UsageBook,
+    contract: Contract,
 ) {
     let in_flight = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
@@ -131,6 +173,7 @@ fn spawn_accept_loop(
                     let status = status.clone();
                     let date_step = date_step.clone();
                     let usage = usage.clone();
+                    let contract = contract.clone();
                     let counter = in_flight.clone();
                     let spawned = thread::Builder::new()
                         .name("http-status-conn".into())
@@ -138,7 +181,13 @@ fn spawn_accept_loop(
                             // Constructed BEFORE handle_connection so its Drop
                             // releases the slot even if handle_connection panics.
                             let _guard = InFlightGuard { counter };
-                            handle_connection(conn, &status, date_step.as_ref(), usage.as_deref());
+                            handle_connection(
+                                conn,
+                                &status,
+                                date_step.as_ref(),
+                                usage.as_deref(),
+                                contract.as_deref(),
+                            );
                         });
                     if let Err(e) = spawned {
                         // The thread never started, so no InFlightGuard was ever
@@ -169,10 +218,42 @@ fn handle_connection(
     status: &Arc<RwLock<SyncStatus>>,
     date_step: Option<&mpsc::Sender<DateStepRequest>>,
     usage: Option<&UsageStore>,
+    contract: Option<&ContractSource>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 1024];
     let n = stream.read(&mut buf).unwrap_or(0);
+
+    // dsync#233: the rig-service contract's `/api/` paths. Every other path answers as before.
+    match rig_contract::api_route(&buf[..n]) {
+        ApiRoute::NotApi => {}
+        ApiRoute::Status => {
+            let (code, body) = contract_status(status, contract);
+            write_response(&mut stream, code, &body);
+            return;
+        }
+        ApiRoute::StateRefused => {
+            let peer = stream.peer_addr().ok().map(|a| a.ip());
+            info!(
+                "[HTTP-Status] PUT /api/state from {:?} refused: {}",
+                peer,
+                rig_contract::NEVER_SWITCHED_OFF
+            );
+            let body = serde_json::json!({ "error": rig_contract::NEVER_SWITCHED_OFF });
+            write_response(&mut stream, 400, body.to_string().as_bytes());
+            return;
+        }
+        ApiRoute::WrongMethod => {
+            let body = serde_json::json!({ "error": "use GET /api/status or PUT /api/state" });
+            write_response(&mut stream, 405, body.to_string().as_bytes());
+            return;
+        }
+        ApiRoute::NotFound => {
+            let body = serde_json::json!({ "error": "dsync has no settings: not found" });
+            write_response(&mut stream, 404, body.to_string().as_bytes());
+            return;
+        }
+    }
 
     match ui_usage::route(&buf[..n]) {
         UsageRoute::None => {}
@@ -375,6 +456,43 @@ fn handle_usage_post(
     }
 }
 
+/// dsync#233 — `GET /api/status`: the status snapshot with the contract fields.
+fn contract_status(
+    status: &Arc<RwLock<SyncStatus>>,
+    contract: Option<&ContractSource>,
+) -> (u16, Vec<u8>) {
+    let ctx = match contract {
+        Some(c) => c.context(),
+        None => ContractContext {
+            run_id: String::new(),
+            loop_state: LoopState::Running,
+            machine: rig_contract::Machine {
+                name: None,
+                addresses: Vec::new(),
+            },
+            machine_problem: None,
+        },
+    };
+    // The lock is held only to copy the snapshot; the envelope is built after it is released.
+    let snapshot = match status.read() {
+        Ok(guard) => guard.clone(),
+        Err(e) => {
+            error!("[HTTP-Status] Status lock poisoned: {}", e);
+            return (500, b"{}".to_vec());
+        }
+    };
+    match rig_contract::envelope(&snapshot, &ctx) {
+        Ok(body) => (200, body),
+        Err(e) => {
+            error!(
+                "[HTTP-Status] Failed to serialize the contract status: {}",
+                e
+            );
+            (500, b"{}".to_vec())
+        }
+    }
+}
+
 fn write_response(stream: &mut TcpStream, code: u16, body: &[u8]) {
     let reason = match code {
         200 => "OK",
@@ -382,6 +500,7 @@ fn write_response(stream: &mut TcpStream, code: u16, body: &[u8]) {
         204 => "No Content",
         400 => "Bad Request",
         403 => "Forbidden",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         503 => "Service Unavailable",
@@ -453,7 +572,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, status, None, None);
+        spawn_accept_loop(listener, status, None, None, None);
 
         let mut conn = TcpStream::connect(("127.0.0.1", port)).expect("connect to status endpoint");
         conn.set_read_timeout(Some(Duration::from_secs(5)))
@@ -503,7 +622,7 @@ mod tests {
         // does (it binds 0.0.0.0), but occupying the port on 0.0.0.0 across all
         // interfaces is the scenario we care about proving doesn't panic — reuse the
         // already-bound `blocker` port number against start_http_status_server.
-        start_http_status_server(status, port, None, None);
+        start_http_status_server(status, port, None, None, None);
         // No assertion beyond "did not panic" — a bind failure is logged and the
         // function returns normally.
         drop(blocker);
@@ -525,7 +644,7 @@ mod tests {
         let status = Arc::new(RwLock::new(SyncStatus::default()));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, status, None, None);
+        spawn_accept_loop(listener, status, None, None, None);
 
         // Hold MAX_CONCURRENT_CONNECTIONS connections open. Each server-side handler
         // thread blocks on its 2s read timeout (we never write anything), so the
@@ -590,7 +709,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, locked_status(), Some(tx), None);
+        spawn_accept_loop(listener, locked_status(), Some(tx), None, None);
         port
     }
 
@@ -606,7 +725,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, locked_status(), Some(tx), None);
+        spawn_accept_loop(listener, locked_status(), Some(tx), None, None);
         port
     }
 
@@ -653,7 +772,7 @@ mod tests {
         // No loop wired at all: 503 too.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().expect("local_addr").port();
-        spawn_accept_loop(listener, locked_status(), None, None);
+        spawn_accept_loop(listener, locked_status(), None, None, None);
         let (headers, _) = exchange(port, POST_STEP);
         assert!(headers.starts_with("HTTP/1.1 503"), "{headers}");
     }
@@ -751,7 +870,7 @@ mod tests {
         let store = Arc::new(UsageStore::load(Some(dir.path().join("ui-usage.json"))));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        spawn_accept_loop(listener, locked_status(), None, Some(store.clone()));
+        spawn_accept_loop(listener, locked_status(), None, Some(store.clone()), None);
         (port, store, dir)
     }
 
@@ -811,5 +930,142 @@ mod tests {
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         assert_eq!(v["mode"], "LOCK");
+    }
+
+    /// dsync#233 — a test server with the contract source (`heartbeat`, `machine.json` text).
+    fn contract_server(
+        heartbeat: Option<Arc<LoopHeartbeat>>,
+        identity: Option<&str>,
+    ) -> (u16, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let identity_file = dir.path().join("machine.json");
+        if let Some(text) = identity {
+            std::fs::write(&identity_file, text).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let source = ContractSource {
+            run_id: "run-1".to_string(),
+            heartbeat,
+            machine: Some(MachineConfig {
+                name: Some("fohabl".to_string()),
+                addresses: Some(vec!["10.77.8.21".parse().unwrap()]),
+            }),
+            identity_file,
+        };
+        spawn_accept_loop(
+            listener,
+            locked_status(),
+            None,
+            None,
+            Some(Arc::new(source)),
+        );
+        (port, dir)
+    }
+
+    fn running_heartbeat() -> Arc<LoopHeartbeat> {
+        let h = Arc::new(LoopHeartbeat::new());
+        h.beat();
+        h
+    }
+
+    #[test]
+    fn api_status_is_the_status_with_the_contract_fields_233() {
+        let (port, _dir) = contract_server(Some(running_heartbeat()), None);
+        let (h, body) = exchange(
+            port,
+            b"GET /api/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let plain: serde_json::Value =
+            serde_json::from_slice(&locked_status().read().unwrap().to_json_bytes().unwrap())
+                .unwrap();
+        for (k, val) in plain.as_object().unwrap() {
+            assert_eq!(v.get(k), Some(val), "field {k} kept");
+        }
+        assert_eq!(v["app"], "dsync");
+        assert_eq!(v["run_id"], "run-1");
+        assert_eq!(v["health"], "ok");
+        assert_eq!(v["problems"], serde_json::json!([]));
+        assert_eq!(v["contract"], 2);
+        assert_eq!(
+            v["machine"],
+            serde_json::json!({"name": "fohabl", "addresses": ["10.77.8.21"]})
+        );
+        assert_eq!(v["state"], "on");
+        assert_eq!(v["switchable"], false);
+    }
+
+    #[test]
+    fn the_mediabox_identity_file_names_the_machine_on_the_wire_233() {
+        let (port, _dir) = contract_server(
+            Some(running_heartbeat()),
+            Some(
+                r#"{"name": "mediabox-besiedka-snv", "venue": "snv", "addresses": ["10.77.8.40"]}"#,
+            ),
+        );
+        let (_, body) = exchange(
+            port,
+            b"GET /api/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["machine"]["name"], "mediabox-besiedka-snv");
+        assert_eq!(v["machine"]["addresses"], serde_json::json!(["10.77.8.40"]));
+    }
+
+    #[test]
+    fn a_stopped_sync_loop_is_bad_on_the_wire_233() {
+        let stale = Arc::new(LoopHeartbeat::last_beat_ago(Duration::from_secs(10)));
+        let (port, _dir) = contract_server(Some(stale), None);
+        let (_, body) = exchange(
+            port,
+            b"GET /api/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["health"], "bad");
+        assert!(v["problems"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("the sync loop stopped"));
+    }
+
+    #[test]
+    fn dsync_has_no_settings_so_config_schema_sources_are_404_233() {
+        let (port, _dir) = contract_server(None, None);
+        for path in ["/api/config", "/api/schema", "/api/sources"] {
+            let raw = format!("GET {path} HTTP/1.1\r\nConnection: close\r\n\r\n");
+            let (h, body) = exchange(port, raw.as_bytes());
+            assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{path}: {h}");
+            assert!(body.contains("\"error\""), "{path}: {body}");
+        }
+    }
+
+    #[test]
+    fn put_api_state_is_refused_dsync_is_the_clock_233() {
+        let (port, _dir) = contract_server(None, None);
+        let (h, body) = exchange(
+            port,
+            b"PUT /api/state HTTP/1.1\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"state\":\"off\"}",
+        );
+        assert!(h.starts_with("HTTP/1.1 400"), "{h}");
+        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            v,
+            serde_json::json!({"error": "dsync is the clock: never switched off"})
+        );
+    }
+
+    #[test]
+    fn the_old_status_paths_keep_the_pipe_bytes_beside_the_contract_233() {
+        let (port, _dir) = contract_server(Some(running_heartbeat()), None);
+        let expected =
+            String::from_utf8(locked_status().read().unwrap().to_json_bytes().unwrap()).unwrap();
+        for path in ["/status", "/"] {
+            let raw = format!("GET {path} HTTP/1.1\r\nConnection: close\r\n\r\n");
+            let (h, body) = exchange(port, raw.as_bytes());
+            assert!(h.starts_with("HTTP/1.1 200 OK"), "{path}: {h}");
+            assert_eq!(body, expected, "{path}");
+        }
     }
 }

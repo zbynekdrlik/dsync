@@ -154,6 +154,36 @@ The stable fields a monitor reads:
 A healthy node: `mode` is `LOCK` or `NANO`, `is_locked` is true, `|ptp_phase_error_us|` is well
 under 50, `last_ptp_rx_age_s` is at most a few seconds and `clock_alarm.active` is false.
 
+## Rig-service contract `/api/status` (dcontroller's Map)
+
+Since 1.35.25 (#233) every node also serves dcontroller's rig-service contract, version 2
+(`docs/rig-service-contract.md` in dcontroller), on the same port:
+
+- `GET /api/status`: every `/status` field above, plus:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `app` | string | `"dsync"`. |
+| `run_id` | string | New at every process start. |
+| `health` | `"ok"` / `"warn"` / `"bad"` | dsync's own judgement. `bad`: the sync loop stopped (no iteration for > 3 s, the status is stale) or `clock_alarm.active`. `warn`: still starting, not phase-locked without an alarm, `ntp_failed`, `ntp_step_storm`, `date_correction_falling_behind`, `gm_allowlist_fail_open`, `ntp_server_unsynchronized`, or an unusable machine identity file. |
+| `problems` | list of strings | Why `health` is not `ok` (`[]` when it is), the `bad` reasons first. |
+| `contract` | integer | `2`. |
+| `machine` | `{name, addresses}` | `name`: the PC's rig name from `/etc/mediabox/machine.json` on a mediabox-built box, else `machine.name` in `config.json`; never the hostname, `null` when neither names it. `addresses`: the source's addresses, else every local IPv4 except loopback, link-local and 100.64.0.0/10 (tailscale). |
+| `state` | string | Always `"on"`. |
+| `switchable` | bool | Always `false`: dsync is the clock. |
+
+- `PUT /api/state` answers 400 `{"error": "dsync is the clock: never switched off"}`.
+- `/api/config`, `/api/schema`, `/api/sources` (and every other `/api/` path) answer 404: dsync has
+  no settings on the Map.
+- Every other path (`/status`, `/`) answers exactly as before.
+
+On a PC without the mediabox identity file, name the machine in `config.json` (the loader never
+writes this key; `addresses` is optional):
+
+```json
+"machine": { "name": "mbc-snv", "addresses": ["10.77.8.5", "10.77.7.5"] }
+```
+
 ## Tray usage `/ui-usage/summary`
 
 Since 1.35.23 (#228) every tray menu click is counted per control. The tray POSTs it to the

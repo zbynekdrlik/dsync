@@ -35,6 +35,9 @@ pub struct LoopHeartbeat {
     origin: Instant,
     /// The last beat, µs after `origin`.
     last_us: AtomicU64,
+    /// dsync#233: the loop has completed an iteration at least once (a heartbeat starts "just
+    /// now" for the time server, which must not read a daemon still starting as a dead loop).
+    beaten: AtomicBool,
 }
 
 impl LoopHeartbeat {
@@ -43,6 +46,7 @@ impl LoopHeartbeat {
         LoopHeartbeat {
             origin: Instant::now(),
             last_us: AtomicU64::new(0),
+            beaten: AtomicBool::new(false),
         }
     }
 
@@ -54,6 +58,7 @@ impl LoopHeartbeat {
                 .checked_sub(ago)
                 .expect("the monotonic clock reaches that far back"),
             last_us: AtomicU64::new(0),
+            beaten: AtomicBool::new(true),
         }
     }
 
@@ -61,6 +66,12 @@ impl LoopHeartbeat {
     pub fn beat(&self) {
         let now_us = self.origin.elapsed().as_micros() as u64;
         self.last_us.store(now_us, Ordering::Relaxed);
+        self.beaten.store(true, Ordering::Relaxed);
+    }
+
+    /// dsync#233: how long since the last beat, `None` while the loop has never iterated.
+    pub fn age_since_first_beat(&self) -> Option<Duration> {
+        self.beaten.load(Ordering::Relaxed).then(|| self.age())
     }
 
     /// How long since the last beat.
@@ -87,9 +98,26 @@ pub fn run<F: FnMut()>(
     time_server: Option<TimeServer>,
     status: Arc<RwLock<SyncStatus>>,
     running: Arc<AtomicBool>,
+    iterate: F,
+) {
+    run_with_heartbeat(
+        time_server,
+        status,
+        running,
+        Arc::new(LoopHeartbeat::new()),
+        iterate,
+    )
+}
+
+/// [`run`] beating a heartbeat the caller also hands to others (dsync#233: the HTTP status
+/// thread judges a stopped loop from it).
+pub fn run_with_heartbeat<F: FnMut()>(
+    time_server: Option<TimeServer>,
+    status: Arc<RwLock<SyncStatus>>,
+    running: Arc<AtomicBool>,
+    heartbeat: Arc<LoopHeartbeat>,
     mut iterate: F,
 ) {
-    let heartbeat = Arc::new(LoopHeartbeat::new());
     let serving = Arc::new(AtomicBool::new(true));
     let _server = ServerGuard {
         thread: time_server.and_then(|ts| {

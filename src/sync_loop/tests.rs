@@ -259,3 +259,27 @@ fn the_heartbeat_s_age_counts_from_its_last_beat_136() {
     heartbeat.beat();
     assert!(heartbeat.age() < Duration::from_secs(1));
 }
+
+#[test]
+fn the_age_since_the_first_beat_is_none_until_the_loop_iterates_233() {
+    let heartbeat = Arc::new(LoopHeartbeat::new());
+    assert_eq!(heartbeat.age_since_first_beat(), None);
+    let running = Arc::new(AtomicBool::new(true));
+    let stop = running.clone();
+    let mut n = 0;
+    run_with_heartbeat(
+        None,
+        Arc::new(RwLock::new(SyncStatus::default())),
+        running,
+        heartbeat.clone(),
+        move || {
+            n += 1;
+            if n == 2 {
+                stop.store(false, Ordering::SeqCst);
+            }
+        },
+    );
+    assert!(heartbeat
+        .age_since_first_beat()
+        .is_some_and(|a| a < Duration::from_secs(1)));
+}

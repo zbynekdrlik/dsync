@@ -279,3 +279,19 @@ fn a_first_install_that_cannot_write_the_template_says_defaults_116() {
         .unwrap_or("")
         .contains("cannot be written"));
 }
+
+#[test]
+fn the_machine_key_is_optional_and_never_written_back_233() {
+    let cfg: Config = serde_json::from_str(r#"{"ntp_server": "strih.lan"}"#).unwrap();
+    assert_eq!(cfg.machine, None);
+    assert!(serde_json::to_value(&cfg).unwrap().get("machine").is_none());
+    let cfg: Config = serde_json::from_str(
+        r#"{"ntp_server": "strih.lan", "machine": {"name": "mbc-snv", "addresses": ["10.77.8.5"]}}"#,
+    )
+    .unwrap();
+    let m = cfg.machine.unwrap();
+    assert_eq!(m.name.as_deref(), Some("mbc-snv"));
+    assert_eq!(m.addresses, Some(vec!["10.77.8.5".parse().unwrap()]));
+    let cfg: Config = serde_json::from_str(r#"{"machine": {"name": "companion-snv"}}"#).unwrap();
+    assert_eq!(cfg.machine.unwrap().addresses, None);
+}

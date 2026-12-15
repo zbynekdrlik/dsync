@@ -46,6 +46,13 @@ pub struct Config {
     /// Advanced system tuning (optional - uses auto-optimized defaults if omitted)
     #[serde(default)]
     pub system: SystemConfig,
+
+    /// dsync#233: this PC's rig name (and optionally its rig addresses) for the rig-service
+    /// contract's `machine` in `GET /api/status`, on a PC without the mediabox identity file
+    /// `/etc/mediabox/machine.json`. Never derived from the hostname: absent = `name: null`.
+    /// Optional and never written back by the loader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<crate::rig_contract::MachineConfig>,
 }
 
 /// The strih PC, the fleet's NTP master (dsync#153, owner 2026-11-03: every node takes its NTP
@@ -61,6 +68,7 @@ impl Default for Config {
             ntp_server_mode: NtpServerConfig::default(),
             http_status: HttpStatusConfig::default(),
             system: SystemConfig::default(),
+            machine: None,
         }
     }
 }
