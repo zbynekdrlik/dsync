@@ -1474,3 +1474,66 @@ fn the_boot_pulls_are_no_latency_step_218() {
         }
     }
 }
+
+/// dsync#235: on the return from a PTP outage the model must never read neither `locked` nor
+/// `holdover`. dstack's linked clock keeps the follower in use while it is one of the two
+/// (`anchored = locked || holdover`); before the fix `holdover` ended with the first packet and
+/// `locked` returned only after the re-engaged gate's 3 windows, and the media clock read
+/// `no source ready` for ~3 s (mediabox-besiedka-snv, 15.12.2026).
+#[test]
+fn the_return_from_an_outage_stays_in_holdover_until_the_lock_is_back_235() {
+    for seed in SEEDS {
+        let mut world = mbc_world(seed ^ 0x235);
+        let mut core = new_core(&world).with_seed(-5.4);
+        run_to_lock(&mut world, &mut core, 120);
+        for _ in 0..(60 * 4) {
+            world.tick(&mut [&mut core]);
+        }
+        world.silence(12_000_000_000, &mut [&mut core]);
+        let m = core.model();
+        assert!(m.holdover && !m.locked, "seed {seed:#x}: {m:?}");
+        let mut ticks = 0;
+        loop {
+            world.tick(&mut [&mut core]);
+            ticks += 1;
+            let m = core.model();
+            assert!(
+                m.locked || m.holdover,
+                "seed {seed:#x}: neither locked nor in holdover {ticks} ticks after PTP came back: {m:?}"
+            );
+            if m.locked {
+                assert!(!m.holdover, "locked again: the holdover ended, {m:?}");
+                break;
+            }
+            assert!(ticks < 60 * 4, "seed {seed:#x}: no re-lock in 60 s");
+        }
+    }
+}
+
+/// dsync#235: the bridge is bounded. Packets that come back but never let the gate lock again end
+/// the holdover after [`super::RECOVERY_HOLDOVER_MAX_NS`]: the model then honestly reads neither.
+#[test]
+fn a_return_that_never_locks_ends_the_holdover_after_the_bound_235() {
+    let mut world = mbc_world(SEEDS[1]);
+    let mut core = new_core(&world).with_seed(-5.4);
+    run_to_lock(&mut world, &mut core, 120);
+    world.silence(12_000_000_000, &mut [&mut core]);
+    // Back, but every window's e is scattered by milliseconds: the gate never sets.
+    world.jitter_ns = 3_000_000.0;
+    let back = world.t;
+    while world.t - back < super::RECOVERY_HOLDOVER_MAX_NS - 2 * SYNC_PERIOD_NS {
+        world.tick(&mut [&mut core]);
+        let m = core.model();
+        assert!(!m.locked, "{m:?}");
+        assert!(
+            m.holdover,
+            "{:.1}s after the return: {m:?}",
+            (world.t - back) as f64 / 1e9
+        );
+    }
+    for _ in 0..8 {
+        world.tick(&mut [&mut core]);
+    }
+    let m = core.model();
+    assert!(!m.locked && !m.holdover, "{m:?}");
+}

@@ -56,6 +56,12 @@ pub const MIN_SAMPLE_SPACING_NS: i64 = 100_000_000;
 /// No allowed time message for this long = stale = holdover (the service's `PTP_TIMEOUT_SECS`).
 pub const STALE_AFTER_NS: i64 = REJOIN_AFTER.as_nanos() as i64;
 
+/// dsync#235: after an outage the model stays in holdover from the first packet back until the
+/// [41] gate locks again, at most this long. A consumer that keeps the follower in use while it is
+/// `locked || holdover` (dstack's linked clock) then never sees a gap between the two; past this
+/// bound a return that does not lock reads honestly as neither.
+pub const RECOVERY_HOLDOVER_MAX_NS: i64 = 60_000_000_000;
+
 /// dsync#136: the follower is SETTLED when, locked, its |e| p90 over the last this many engaged
 /// windows (late windows left out) is within [`SETTLED_P90_NS`] and the phase a boot pull still
 /// retires is within it too.
