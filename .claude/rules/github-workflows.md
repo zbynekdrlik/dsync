@@ -94,3 +94,15 @@ This is the general form of an idempotency guard silently absorbing a legitimate
 with an early "already done, skip the rest" branch has the same risk under `--failed` rerun. When
 in doubt, read the job's own early steps for a skip/short-circuit condition before assuming a
 rerun re-attempts everything a human would expect it to.
+
+## Which run to watch after a push (#230)
+
+- A push to `dev` starts only the Stability Gate. `ci.yml` runs on `pull_request` (and `push` to
+  `master`), so CI for a dev HEAD starts only when the dev→master PR is open or updated.
+- The tag-push `Release` run reports `headBranch: master`, not the tag name. A waiter that matches
+  `v1.35.x` in `headBranch` never matches. Match on the run being newer than the merge, or read
+  `gh release view vX.Y.Z --json assets`.
+- `Build Check` compiles EVERY test target, `main.rs`'s own `mod tests` too, which neither
+  `cargo test --lib` nor `--test '*'` builds. A new `Config` field broke only that (#233,
+  `config_with_ntp`). Before a push that changes a struct, run `cargo test --no-run` (all
+  targets) and `cargo check --tests --target x86_64-pc-windows-gnu`.

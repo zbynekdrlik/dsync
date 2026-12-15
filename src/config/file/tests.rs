@@ -279,3 +279,34 @@ fn a_first_install_that_cannot_write_the_template_says_defaults_116() {
         .unwrap_or("")
         .contains("cannot be written"));
 }
+
+#[test]
+fn the_machine_key_is_optional_and_never_written_back_233() {
+    let d = dir();
+    std::fs::write(&d.config, r#"{"ntp_server": "strih.lan", "system": {}}"#).unwrap();
+    let loaded = load(&d.config, &d.last_good);
+    assert_eq!(loaded.state.loaded_from, LOADED_FROM_FILE);
+    assert_eq!(loaded.config.machine, None);
+    let on_disk: serde_json::Value = serde_json::from_slice(&read(&d.config)).unwrap();
+    assert!(on_disk.get("machine").is_none(), "{on_disk}");
+    let rendered = serde_json::to_value(&loaded.config).unwrap();
+    assert!(rendered.get("machine").is_none());
+}
+
+#[test]
+fn a_malformed_machine_block_never_fails_the_config_233() {
+    for machine in [
+        r#"{"name": "mbc-snv", "addresses": ["not-an-ip"]}"#,
+        r#"{"name": 7}"#,
+        r#""mbc-snv""#,
+        r#"[1, 2]"#,
+    ] {
+        let d = dir();
+        let text = format!(r#"{{"ntp_server": "strih.lan", "machine": {machine}}}"#);
+        std::fs::write(&d.config, &text).unwrap();
+        let loaded = load(&d.config, &d.last_good);
+        assert_eq!(loaded.state.loaded_from, LOADED_FROM_FILE, "{machine}");
+        assert_eq!(loaded.config.ntp_server, "strih.lan");
+        assert!(loaded.config.machine.is_some(), "{machine}");
+    }
+}
