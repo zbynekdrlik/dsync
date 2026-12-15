@@ -242,9 +242,11 @@ impl MembershipRefresh {
         }
     }
 
-    /// A join or a re-join was made at `now` (it sent its own report).
+    /// A join or a re-join was made at `now` (it sent its own report, so it also ends a failure
+    /// streak: the next failure WARNs again).
     pub fn note_join(&mut self, now: Instant) {
         self.last = now;
+        self.failing = false;
     }
 
     /// The refresh made at `now` failed: the next one is due [`MEMBERSHIP_RETRY_AFTER`] later
@@ -302,6 +304,11 @@ mod tests {
         assert!(!r.succeeded());
         assert!(!r.due(at(279), false), "then on the period again");
         assert!(r.due(at(280), false));
+        // A failure, then a re-join (a successful send): the next failure is a new streak.
+        assert!(r.failed(at(280)));
+        r.note_join(at(300));
+        assert!(r.due(at(360), false));
+        assert!(r.failed(at(360)), "a re-join ended the old streak");
     }
 
     use super::*;
