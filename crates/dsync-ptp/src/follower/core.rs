@@ -125,6 +125,10 @@ pub struct FollowerCore {
     gm_uuid: Option<[u8; 6]>,
     last_time_message_ns: i64,
     stale: bool,
+    /// dsync#235: PTP came back after an outage at this raw-counter instant and the gate has not
+    /// locked again yet: the model still reads `holdover` (bounded by
+    /// [`RECOVERY_HOLDOVER_MAX_NS`]). `None` outside such a return.
+    recovering_since_ns: Option<i64>,
     prev_t1_ns: i64,
     window: Vec<Sample>,
     /// dsync#160: the window minima of the last ~10 s; their floor is the phase measurement.
@@ -171,6 +175,7 @@ impl FollowerCore {
             gm_uuid: None,
             last_time_message_ns: started_ns,
             stale: false,
+            recovering_since_ns: None,
             prev_t1_ns: 0,
             window: Vec::with_capacity(WINDOW_SAMPLES),
             floor: DelayFloor::new(),
@@ -276,7 +281,7 @@ impl FollowerCore {
         ClockModel {
             anchored: anchor.is_some(),
             locked: self.gate.locked() && !self.stale,
-            holdover: self.stale && anchor.is_some(),
+            holdover: (self.stale || self.recovering_since_ns.is_some()) && anchor.is_some(),
             m0,
             ptp0: v0.wrapping_sub(anchor.unwrap_or(0)),
             rate_ppm: self.clock.rate_ppm(),
@@ -366,13 +371,25 @@ impl FollowerCore {
         if silent && !self.stale {
             self.enter_holdover(mono_now_ns);
         }
+        if let Some(since) = self.recovering_since_ns {
+            if !self.stale && mono_now_ns.saturating_sub(since) > RECOVERY_HOLDOVER_MAX_NS {
+                self.recovering_since_ns = None;
+                warn!(
+                    "[FOLLOWER] PTP back for {}s and not locked again: holdover ends, the clock is not locked",
+                    RECOVERY_HOLDOVER_MAX_NS / 1_000_000_000
+                );
+            }
+        }
     }
 
     fn note_time_message(&mut self, mono_rx_ns: i64) {
         self.last_time_message_ns = self.last_time_message_ns.max(mono_rx_ns);
         if self.stale {
             self.stale = false;
-            info!("[FOLLOWER] PTP is back: leaving holdover");
+            // dsync#235: the holdover continues until the gate locks again (the re-engaged core
+            // steers the same continuous line meanwhile).
+            self.recovering_since_ns = Some(mono_rx_ns);
+            info!("[FOLLOWER] PTP is back: holdover until the lock returns");
         }
     }
 
@@ -737,6 +754,9 @@ impl FollowerCore {
         );
         if let Some(event) = close.gate_event {
             info!("[FOLLOWER] lock gate: {:?}", event);
+        }
+        if self.gate.locked() && self.recovering_since_ns.take().is_some() {
+            info!("[FOLLOWER] locked again: leaving holdover");
         }
         if let Some(baseline) = close.baseline_ppm {
             self.rate.drift_baseline_ppm = baseline;
