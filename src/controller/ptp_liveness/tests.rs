@@ -1207,6 +1207,7 @@ fn a_move_that_hears_ptp_is_kept_and_its_measurement_restarts_239() {
         .returning(|_| Ok(dante_outcome()));
     let (mut c, _st) = songs_snv(net);
     let t0 = c.last_ptp_packet;
+    c.rate.last_offset_us = Some(5.0);
     c.pending_syncs.insert(
         7,
         PendingSync {
@@ -1288,6 +1289,10 @@ fn a_nic_deaf_once_is_tried_again_after_its_backoff_and_kept_when_it_hears_239()
     c.maybe_follow_gm_subnet(later + Duration::from_secs(1));
     assert!(c.ptp_liveness.gm_follow_pending.is_none());
     assert_eq!(c.ptp_liveness.joined_ip, Some(SONGS_DANTE));
+    assert!(
+        c.ptp_liveness.gm_follow_refused.is_empty(),
+        "a success resets the failure count"
+    );
 }
 
 #[test]

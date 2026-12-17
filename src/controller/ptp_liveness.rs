@@ -471,6 +471,10 @@ where
             if self.last_ptp_packet > at {
                 info!("[NET] PTP flows on {target} (the grandmaster's subnet)");
                 self.ptp_liveness.gm_follow_pending = None;
+                // A working NIC starts its next deaf episode at the first backoff again.
+                self.ptp_liveness
+                    .gm_follow_refused
+                    .retain(|r| r.ip != target);
             } else if self.ptp_stale_at(now) {
                 let refused = &mut self.ptp_liveness.gm_follow_refused;
                 let failures = refused
@@ -491,6 +495,8 @@ where
                     wait.as_secs() / 60
                 );
                 self.ptp_liveness.gm_follow_pending = None;
+                // The "no usable NIC" WARN may name this refusal next.
+                self.ptp_liveness.gm_follow_none_warned = None;
             }
         }
         if self.ptp_liveness.pinned.is_some()
