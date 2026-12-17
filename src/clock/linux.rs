@@ -87,6 +87,31 @@ impl SystemClock for LinuxClock {
         Ok(())
     }
 
+    /// dsync#237: clear `STA_UNSYNC` (every other status bit kept) with a fresh `maxerror` /
+    /// `esterror`, so the kernel's 11-minute RTC sync (`CONFIG_RTC_SYSTOHC`) writes the board
+    /// clock. The frequency word is not touched (`ADJ_FREQUENCY` is not in the modes).
+    fn mark_synchronized(&mut self) -> Result<()> {
+        let mut query: timex = unsafe { mem::zeroed() };
+        if unsafe { adjtimex(&mut query) } < 0 {
+            return Err(anyhow!(
+                "adjtimex status read failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut tx: timex = unsafe { mem::zeroed() };
+        tx.modes = libc::ADJ_STATUS | libc::ADJ_MAXERROR | libc::ADJ_ESTERROR;
+        tx.status = crate::rtc_sync::synchronized_status(query.status);
+        tx.maxerror = crate::rtc_sync::MARK_MAXERROR_US as _;
+        tx.esterror = crate::rtc_sync::MARK_ESTERROR_US as _;
+        if unsafe { adjtimex(&mut tx) } < 0 {
+            return Err(anyhow!(
+                "adjtimex could not mark the clock synchronized: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
     /// dsync#119 (1.11.1): the step law (`super::step::step_wall`) -- the wall moves by
     /// exactly `offset`, measured against `CLOCK_MONOTONIC` (the same law as on Windows).
     fn step_clock(&mut self, offset: Duration, sign: i8) -> Result<()> {

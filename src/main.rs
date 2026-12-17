@@ -424,6 +424,9 @@ fn run_sync_loop(
     // dsync#233: the sync loop's heartbeat, shared with the HTTP thread (a stopped loop is
     // `bad` in `/api/status`).
     let loop_heartbeat = Arc::new(sync_loop::LoopHeartbeat::new());
+    // dsync#237: who keeps the board clock (RTC): dsync, another time service, or nobody (no RTC,
+    // or not Linux: Windows writes it itself).
+    let rtc_keeper = dsync::rtc_sync::detect_keeper();
     if http_status_config.enabled {
         info!(
             "[HTTP-Status] Enabled — starting on port {}",
@@ -444,6 +447,7 @@ fn run_sync_loop(
                 machine: machine_config,
                 identity_file: std::path::PathBuf::from(dsync::rig_contract::MEDIABOX_MACHINE_FILE),
                 started: Instant::now(),
+                rtc_keeper: rtc_keeper.as_ref().map(|k| k.name().to_string()),
             })),
         );
     } else {
@@ -548,6 +552,14 @@ fn run_sync_loop(
         info!("[FALLBACK] off (system.fallback.enabled is false)");
     }
     controller.set_config_state(config_state);
+    match &rtc_keeper {
+        Some(dsync::rtc_sync::Keeper::Dsync) => controller.enable_rtc_keeping(),
+        Some(dsync::rtc_sync::Keeper::Foreign(name)) => info!(
+            "[RTC] the board clock is left to {}: it writes the RTC, dsync does not mark the clock",
+            name
+        ),
+        None => info!("[RTC] nothing to keep: no RTC on this box, or the OS writes it itself"),
+    }
     let burst_client = ntp_client.clone();
     match dsync::ntp_burst::NtpBurstThread::spawn(
         move || burst_client.get_offset(),

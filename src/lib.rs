@@ -22,6 +22,7 @@ pub mod ntp_server;
 pub mod phase_slew;
 pub mod pinned_wait;
 pub mod rig_contract;
+pub mod rtc_sync;
 pub use dsync_ptp::phase_window;
 pub use dsync_ptp::ptp;
 pub use dsync_ptp::ptp_phase_lock;

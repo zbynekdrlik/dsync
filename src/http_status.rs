@@ -55,6 +55,9 @@ pub struct ContractSource {
     /// When the daemon started serving: a loop that never iterates turns `bad` after
     /// [`rig_contract::NOT_STARTED_BAD_AFTER`].
     pub started: std::time::Instant,
+    /// dsync#237: who keeps the board clock (`"dsync"` or another time service), `None` with no
+    /// RTC to keep. With a keeper, `/api/status.rtc` reports it and the RTC offset now.
+    pub rtc_keeper: Option<String>,
 }
 
 impl ContractSource {
@@ -86,6 +89,7 @@ impl ContractSource {
             loop_state,
             machine,
             machine_problems,
+            rtc: crate::rtc_sync::status_view(self.rtc_keeper.as_deref()),
         }
     }
 }
@@ -518,6 +522,7 @@ fn contract_status(
                 addresses: Vec::new(),
             },
             machine_problems: Vec::new(),
+            rtc: None,
         },
     };
     // The lock is held only to copy the snapshot; the envelope is built after it is released.
@@ -997,6 +1002,7 @@ mod tests {
             machine: Some(serde_json::json!({"name": "fohabl", "addresses": ["10.77.8.21"]})),
             identity_file,
             started: std::time::Instant::now(),
+            rtc_keeper: Some("dsync".to_string()),
         };
         spawn_accept_loop(
             listener,
@@ -1040,6 +1046,15 @@ mod tests {
         );
         assert_eq!(v["state"], "on");
         assert_eq!(v["switchable"], false);
+        // dsync#237: the board clock's keeper and its offset now (null where unreadable).
+        assert_eq!(v["rtc"]["keeper"], "dsync");
+        let offset = &v["rtc"]["offset_s"];
+        assert!(offset.is_i64() || offset.is_null(), "{offset}");
+        if std::path::Path::new("/sys/class/rtc/rtc0/since_epoch").exists()
+            && cfg!(target_os = "linux")
+        {
+            assert!(offset.is_i64(), "a readable RTC gives a number: {offset}");
+        }
     }
 
     #[test]
@@ -1127,6 +1142,7 @@ mod tests {
             machine: Some(serde_json::json!({"name": 7})),
             identity_file,
             started: std::time::Instant::now(),
+            rtc_keeper: None,
         };
         spawn_accept_loop(
             listener,

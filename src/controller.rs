@@ -38,6 +38,10 @@ pub use date_sync::{BootNtpError, BootNtpResult, BootNtpSpawner};
 /// `ptp_liveness` field.
 mod ptp_liveness;
 
+/// dsync#237 — keep the board clock (RTC) in step: mark the clock synchronized while it is good,
+/// so the kernel's 11-minute sync writes the RTC. Its state is the one `rtc` field.
+mod rtc_keep;
+
 /// dsync#129 — the PTP sender's and the grandmaster's identity as a Sync carries them: logged
 /// and published on `/status`, report-only. A child module like `date_sync`; its state is the one
 /// `current_ptp_sender` field.
@@ -855,6 +859,9 @@ where
     /// dsync#112 — the PTP re-join schedule, the receive rate and `/status.rejoin`, owned by
     /// `controller/ptp_liveness.rs`.
     ptp_liveness: ptp_liveness::PtpLiveness,
+    /// dsync#237 — the RTC keeping schedule (`controller/rtc_keep.rs`); off until `main` enables
+    /// it on a Linux box no other time service keeps.
+    rtc: crate::rtc_sync::RtcKeep,
     /// dsync#116: where the running config came from (`None` until `main` says; the unit
     /// tests' controllers never do). Anything but `"file"` keeps the clock alarm active.
     config_state: Option<ConfigState>,
@@ -1068,6 +1075,7 @@ where
             phase_slew_preserve_streak: 0,
             date_sync,
             ptp_liveness: ptp_liveness::PtpLiveness::default(),
+            rtc: crate::rtc_sync::RtcKeep::default(),
             config_state: None,
             ntp_burst: ntp_check::NtpBurstState::default(),
             freq_seed: freq_seed::FreqSeed::default(),
@@ -2170,6 +2178,8 @@ where
         self.maybe_rejoin_ptp(Instant::now());
         // dsync#235: and re-send the membership on its period while PTP flows.
         self.maybe_refresh_membership(Instant::now());
+        // dsync#237: and keep the board clock in step while the clock is good.
+        self.maybe_keep_rtc(Instant::now());
         self.maybe_leave_link_local(Instant::now());
         // dsync#226: the grandmaster on the pinned NIC's subnet?
         self.check_gm_subnet(Instant::now());

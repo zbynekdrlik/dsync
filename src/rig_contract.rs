@@ -322,6 +322,9 @@ pub struct ContractContext {
     /// Problems found while resolving the machine (an unreadable or unusable identity file, a
     /// malformed `machine` in `config.json`).
     pub machine_problems: Vec<String>,
+    /// dsync#237: `{keeper, offset_s}` of the board clock, `None` with no RTC to keep (the field
+    /// is then absent).
+    pub rtc: Option<serde_json::Value>,
 }
 
 /// The `/api/status` body: every field of `status` as `/status` serves it, plus the contract
@@ -344,6 +347,9 @@ pub fn envelope(status: &SyncStatus, ctx: &ContractContext) -> serde_json::Resul
         obj.insert("machine".into(), serde_json::to_value(&ctx.machine)?);
         obj.insert("state".into(), "on".into());
         obj.insert("switchable".into(), false.into());
+        if let Some(rtc) = &ctx.rtc {
+            obj.insert("rtc".into(), rtc.clone());
+        }
     }
     serde_json::to_vec(&value)
 }
