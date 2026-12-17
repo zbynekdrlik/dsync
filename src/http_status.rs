@@ -55,9 +55,9 @@ pub struct ContractSource {
     /// When the daemon started serving: a loop that never iterates turns `bad` after
     /// [`rig_contract::NOT_STARTED_BAD_AFTER`].
     pub started: std::time::Instant,
-    /// dsync#237: who keeps the board clock (`"dsync"` or another time service), `None` with no
-    /// RTC to keep. With a keeper, `/api/status.rtc` reports it and the RTC offset now.
-    pub rtc_keeper: Option<String>,
+    /// dsync#237: the box has an RTC to keep (Linux): `/api/status.rtc` reports who keeps it
+    /// and its offset, read at each request.
+    pub rtc: bool,
 }
 
 impl ContractSource {
@@ -89,7 +89,11 @@ impl ContractSource {
             loop_state,
             machine,
             machine_problems,
-            rtc: crate::rtc_sync::status_view(self.rtc_keeper.as_deref()),
+            rtc: if self.rtc {
+                crate::rtc_sync::status_view()
+            } else {
+                None
+            },
         }
     }
 }
@@ -1002,7 +1006,7 @@ mod tests {
             machine: Some(serde_json::json!({"name": "fohabl", "addresses": ["10.77.8.21"]})),
             identity_file,
             started: std::time::Instant::now(),
-            rtc_keeper: Some("dsync".to_string()),
+            rtc: true,
         };
         spawn_accept_loop(
             listener,
@@ -1046,14 +1050,15 @@ mod tests {
         );
         assert_eq!(v["state"], "on");
         assert_eq!(v["switchable"], false);
-        // dsync#237: the board clock's keeper and its offset now (null where unreadable).
-        assert_eq!(v["rtc"]["keeper"], "dsync");
-        let offset = &v["rtc"]["offset_s"];
-        assert!(offset.is_i64() || offset.is_null(), "{offset}");
-        if std::path::Path::new("/sys/class/rtc/rtc0/since_epoch").exists()
-            && cfg!(target_os = "linux")
-        {
-            assert!(offset.is_i64(), "a readable RTC gives a number: {offset}");
+        // dsync#237: present exactly where this machine has an RTC to keep; the keeper is
+        // whichever time service runs here (a CI runner may run chronyd).
+        match crate::rtc_sync::detect_keeper() {
+            Some(keeper) => {
+                assert_eq!(v["rtc"]["keeper"], keeper.name());
+                let offset = &v["rtc"]["offset_s"];
+                assert!(offset.is_i64(), "a readable RTC gives a number: {offset}");
+            }
+            None => assert!(v.get("rtc").is_none(), "{}", v["rtc"]),
         }
     }
 
@@ -1142,7 +1147,7 @@ mod tests {
             machine: Some(serde_json::json!({"name": 7})),
             identity_file,
             started: std::time::Instant::now(),
-            rtc_keeper: None,
+            rtc: false,
         };
         spawn_accept_loop(
             listener,

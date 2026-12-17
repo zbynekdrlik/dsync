@@ -862,6 +862,9 @@ where
     /// dsync#237 — the RTC keeping schedule (`controller/rtc_keep.rs`); off until `main` enables
     /// it on a Linux box no other time service keeps.
     rtc: crate::rtc_sync::RtcKeep,
+    /// dsync#237 — asks whether another time service runs, before each mark (`None`: never
+    /// enabled).
+    rtc_probe: Option<rtc_keep::RtcProbe>,
     /// dsync#116: where the running config came from (`None` until `main` says; the unit
     /// tests' controllers never do). Anything but `"file"` keeps the clock alarm active.
     config_state: Option<ConfigState>,
@@ -1076,6 +1079,7 @@ where
             date_sync,
             ptp_liveness: ptp_liveness::PtpLiveness::default(),
             rtc: crate::rtc_sync::RtcKeep::default(),
+            rtc_probe: None,
             config_state: None,
             ntp_burst: ntp_check::NtpBurstState::default(),
             freq_seed: freq_seed::FreqSeed::default(),

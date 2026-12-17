@@ -447,7 +447,7 @@ fn run_sync_loop(
                 machine: machine_config,
                 identity_file: std::path::PathBuf::from(dsync::rig_contract::MEDIABOX_MACHINE_FILE),
                 started: Instant::now(),
-                rtc_keeper: rtc_keeper.as_ref().map(|k| k.name().to_string()),
+                rtc: rtc_keeper.is_some(),
             })),
         );
     } else {
@@ -553,11 +553,12 @@ fn run_sync_loop(
     }
     controller.set_config_state(config_state);
     match &rtc_keeper {
-        Some(dsync::rtc_sync::Keeper::Dsync) => controller.enable_rtc_keeping(),
-        Some(dsync::rtc_sync::Keeper::Foreign(name)) => info!(
-            "[RTC] the board clock is left to {}: it writes the RTC, dsync does not mark the clock",
-            name
-        ),
+        Some(keeper) => {
+            if let dsync::rtc_sync::Keeper::Foreign(name) = keeper {
+                info!("[RTC] {name} runs at start: the board clock is left to it while it runs");
+            }
+            controller.enable_rtc_keeping(Box::new(dsync::rtc_sync::probe_foreign));
+        }
         None => info!("[RTC] nothing to keep: no RTC on this box, or the OS writes it itself"),
     }
     let burst_client = ntp_client.clone();

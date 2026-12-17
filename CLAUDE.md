@@ -155,6 +155,9 @@ on either platform skips `publish` — no release with a missing asset).
 - The :8898 HTTP server + dcontroller's rig-service contract (#233: `/status` bytes unchanged,
   `/api/status` envelope, health from the heartbeat, raw `machine` config, one head deadline) →
   `.claude/rules/http-status-contract.md` (auto-loads on its `paths:`)
+- The board clock (RTC) kept in step on Linux (#237: `STA_UNSYNC` renewed every 60 s while [41]
+  holds on a confirmed date, any other time service wins, un-marked at stop) →
+  `.claude/rules/rtc-keeping.md` (auto-loads on its `paths:`)
 - DSCP marking of timesync sockets (#52 — which sockets are markable per platform: Linux ntp_server
   reply YES, Linux rsntp client NO handle, Windows filters IP_TOS; the `dscp<<2` TOS-byte math;
   fail-open; socket2 0.5.10 set_tos) → `.claude/rules/dscp-marking.md` (auto-loads on its `paths:`)

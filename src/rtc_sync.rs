@@ -6,15 +6,17 @@
 //! RTC drifted for the whole uptime and every boot started 1-2 minutes off until dsync's first step.
 //!
 //! The decision is pure and lives here:
-//! - [`RtcKeep`]: while the clock is good (the [41] phase lock), mark it synchronized every
-//!   [`REASSERT_EVERY`]; the kernel's own `maxerror` growth (500 µs/s up to 16 s) un-marks it
-//!   ~9 h after dsync stops or loses the lock, with no action needed.
-//! - [`foreign_keeper`]: another time service that writes the RTC (chrony, ntpd, timesyncd) is
-//!   left alone.
+//! - [`RtcKeep`]: while the clock is good (the [41] phase lock on a confirmed date), mark it
+//!   synchronized every [`REASSERT_EVERY`]. A dsync that stops un-marks it at once (`Drop` of the
+//!   Linux clock); one that crashes or loses the lock leaves it to the kernel's own `maxerror`
+//!   growth (500 µs/s up to 16 s), which un-marks it ~9 h later.
+//! - [`foreign_keeper`]: a box where another time service runs is left alone, checked again
+//!   before every mark.
+//! - [`mark_request`] / [`unmark_request`]: the exact `adjtimex` fields.
 //! - [`rtc_offset_s`]: RTC − system clock for `/api/status`.
 //!
-//! The OS glue (`adjtimex`, `/proc`, `/sys/class/rtc`) is in `clock/linux.rs` and
-//! [`linux`] below. Windows writes the RTC itself when the time is set: nothing to do there.
+//! The OS glue (`adjtimex` in `clock/linux.rs`, `/proc` and `/sys/class/rtc` in [`linux`]) is
+//! thin. Windows writes the RTC itself when the time is set: nothing to do there.
 
 use std::time::{Duration, Instant};
 
@@ -34,16 +36,26 @@ pub const MARK_MAXERROR_US: i64 = 100_000;
 /// [41] phase lock holds (well under 1 ms against the fleet line).
 pub const MARK_ESTERROR_US: i64 = 1_000;
 
-/// Process names (`/proc/<pid>/comm`, at most 15 characters) of services that write the RTC
-/// themselves. `chronyd` only with its `rtcsync` directive (else it does not touch the RTC).
-const FOREIGN_ALWAYS: [&str; 3] = ["ntpd", "systemd-timesyn", "ntpsec"];
+/// The kernel's `adjtimex` mode and status bits (`include/uapi/linux/timex.h`), spelled out so
+/// the request is built and tested on every platform; a Linux test pins them against `libc`.
+pub const ADJ_FREQUENCY: u32 = 0x0002;
+pub const ADJ_MAXERROR: u32 = 0x0004;
+pub const ADJ_ESTERROR: u32 = 0x0008;
+pub const ADJ_STATUS: u32 = 0x0010;
+pub const STA_UNSYNC: i32 = 0x0040;
+
+/// Process names (`/proc/<pid>/comm`) of time services that own the clock's sync status and the
+/// RTC. Any running one wins: chrony sets `STA_UNSYNC` itself while it is unsynchronized and
+/// tracks the RTC with `rtcfile` (the kernel's writes would break that), timesyncd and ntpd mark
+/// the clock themselves. ntpsec's daemon is `ntpd` too. The fleet's installer disables all three.
+const FOREIGN: [&str; 3] = ["chronyd", "ntpd", "systemd-timesyn"];
 
 /// Who keeps the RTC on this box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Keeper {
     /// dsync marks the clock synchronized; the kernel writes the RTC.
     Dsync,
-    /// Another service does it; dsync leaves the kernel status alone.
+    /// Another time service runs; dsync leaves the kernel status alone.
     Foreign(String),
 }
 
@@ -57,51 +69,70 @@ impl Keeper {
     }
 }
 
-/// The service that writes the RTC, if another one runs. `comms` are the running processes'
-/// names; `chrony_conf` the text of chrony's configuration (with its included files), if read.
-pub fn foreign_keeper<S: AsRef<str>>(comms: &[S], chrony_conf: Option<&str>) -> Option<String> {
-    for comm in comms {
-        let comm = comm.as_ref().trim();
-        if FOREIGN_ALWAYS.contains(&comm) {
-            return Some(comm.to_string());
-        }
-        if comm == "chronyd" && chrony_conf.is_some_and(chrony_writes_rtc) {
-            return Some("chronyd".to_string());
-        }
+/// The time service that keeps the clock instead of dsync, if one runs. `comms` are the running
+/// processes' names.
+pub fn foreign_keeper<S: AsRef<str>>(comms: &[S]) -> Option<String> {
+    comms
+        .iter()
+        .map(|c| c.as_ref().trim())
+        .find(|c| FOREIGN.contains(c))
+        .map(str::to_string)
+}
+
+/// The `adjtimex` fields of a mark: `modes`, `status`, `maxerror`, `esterror`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimexRequest {
+    pub modes: u32,
+    pub status: i32,
+    pub maxerror: i64,
+    pub esterror: i64,
+}
+
+/// Mark the clock synchronized: the current status with only `STA_UNSYNC` cleared (`ADJ_STATUS`
+/// replaces the whole word: a bit like `STA_PLL` set by someone else must survive; the kernel
+/// masks the read-only bits itself), a fresh `maxerror` / `esterror`, and never the frequency.
+/// The read of `current` and this write are two calls: another writer between them would lose
+/// its status change; dsync is the only writer on its boxes (a foreign service is never marked).
+pub fn mark_request(current: i32) -> TimexRequest {
+    TimexRequest {
+        modes: ADJ_STATUS | ADJ_MAXERROR | ADJ_ESTERROR,
+        status: current & !STA_UNSYNC,
+        maxerror: MARK_MAXERROR_US,
+        esterror: MARK_ESTERROR_US,
     }
-    None
 }
 
-/// Whether a chrony configuration has an active `rtcsync` directive.
-fn chrony_writes_rtc(conf: &str) -> bool {
-    conf.lines().any(|line| {
-        let line = line.trim();
-        !line.starts_with('#')
-            && !line.starts_with('!')
-            && !line.starts_with(';')
-            && line.split_whitespace().next() == Some("rtcsync")
-    })
-}
-
-/// The kernel's `STA_UNSYNC` status bit (`include/uapi/linux/timex.h`), the same on every
-/// platform; spelled out so the status arithmetic compiles and is tested off Linux too.
-pub const STA_UNSYNC: i32 = 0x0040;
-
-/// The status word a mark writes: the current one with only `STA_UNSYNC` cleared. Keeping every
-/// other bit matters: `ADJ_STATUS` replaces the whole word, and a bit like `STA_PLL` or
-/// `STA_NANO` set by someone else must survive.
-pub fn synchronized_status(current: i32) -> i32 {
-    current & !STA_UNSYNC
+/// Un-mark the clock when dsync stops: `STA_UNSYNC` set, every other bit kept, nothing else.
+pub fn unmark_request(current: i32) -> TimexRequest {
+    TimexRequest {
+        modes: ADJ_STATUS,
+        status: current | STA_UNSYNC,
+        maxerror: 0,
+        esterror: 0,
+    }
 }
 
 /// RTC − system clock, in whole seconds (the RTC counts whole seconds; the system clock is
-/// floored to its second, so 0 means "the same second"). Positive: the RTC is ahead.
+/// floored to its second, so 0 means "the same second", ±1 at a second's edge). Positive: the RTC
+/// is ahead. An RTC kept in LOCAL time reads its zone's offset here (hours): the kernel's sync
+/// writes UTC, so such a box should be switched to a UTC RTC (`timedatectl set-local-rtc 0`).
 pub fn rtc_offset_s(rtc_epoch_s: i64, wall_ns: i64) -> i64 {
     rtc_epoch_s - wall_ns.div_euclid(1_000_000_000)
 }
 
+/// What the schedule says at a due moment, after the keeper probe ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeeperChange {
+    /// No change since the last probe.
+    Same,
+    /// Another time service started (or was found at the first probe): dsync leaves the clock.
+    LeftTo(String),
+    /// The other service is gone: dsync keeps the clock again.
+    Back,
+}
+
 /// The re-assert schedule. Disabled until [`RtcKeep::enable`]: a controller under test, a
-/// Windows box and a box with a foreign keeper never mark anything.
+/// Windows box and a box with no RTC never mark anything.
 #[derive(Debug, Default)]
 pub struct RtcKeep {
     enabled: bool,
@@ -110,10 +141,12 @@ pub struct RtcKeep {
     failed_at: Option<Instant>,
     /// Whether the clock was marked at least once since it last became good (for the log).
     marking: bool,
+    /// The other time service found at the last probe.
+    foreign: Option<String>,
 }
 
 impl RtcKeep {
-    /// Turn the keeping on (dsync is the keeper on this box).
+    /// Turn the keeping on (the box has an RTC to keep).
     pub fn enable(&mut self) {
         self.enabled = true;
     }
@@ -122,8 +155,9 @@ impl RtcKeep {
         self.enabled
     }
 
-    /// Whether to mark the clock synchronized now. `clock_good`: the [41] phase lock holds.
-    /// The clock turning bad forgets the schedule, so the next good moment marks at once.
+    /// Whether to probe for another keeper and mark the clock now. `clock_good`: the [41] lock
+    /// holds on a confirmed date with PTP live. The clock turning bad forgets the schedule, so
+    /// the next good moment marks at once.
     pub fn due(&mut self, now: Instant, clock_good: bool) -> bool {
         if !self.enabled {
             return false;
@@ -140,6 +174,29 @@ impl RtcKeep {
             None => true,
             Some(at) => now.saturating_duration_since(at) >= REASSERT_EVERY,
         }
+    }
+
+    /// Record the keeper probe at a due moment. With another keeper running the moment counts as
+    /// handled (probed again after [`REASSERT_EVERY`]) and nothing is marked.
+    pub fn probed(&mut self, now: Instant, foreign: Option<String>) -> KeeperChange {
+        let change = match (&self.foreign, &foreign) {
+            (None, Some(name)) => KeeperChange::LeftTo(name.clone()),
+            (Some(old), Some(name)) if old != name => KeeperChange::LeftTo(name.clone()),
+            (Some(_), None) => KeeperChange::Back,
+            _ => KeeperChange::Same,
+        };
+        self.foreign = foreign;
+        if self.foreign.is_some() {
+            self.last_mark = Some(now);
+            self.failed_at = None;
+            self.marking = false;
+        }
+        change
+    }
+
+    /// Whether another keeper ran at the last probe (mark nothing).
+    pub fn left_to_another(&self) -> bool {
+        self.foreign.is_some()
     }
 
     /// A mark succeeded. Returns `true` for the first mark since the clock became good (log it).
@@ -159,19 +216,13 @@ impl RtcKeep {
     }
 }
 
-/// Who keeps this box's RTC, read once at start: `None` on a box with no RTC (and off Linux,
-/// where the OS writes the RTC itself), another time service if one writes it, else dsync.
+/// Who keeps this box's RTC, read now: `None` on a box with no RTC (and off Linux, where the OS
+/// writes the RTC itself), another time service if one runs, else dsync.
 pub fn detect_keeper() -> Option<Keeper> {
     #[cfg(target_os = "linux")]
     {
         linux::rtc_epoch_s()?;
-        let names = linux::process_names();
-        let chrony = if names.iter().any(|n| n == "chronyd") {
-            linux::chrony_conf()
-        } else {
-            None
-        };
-        Some(match foreign_keeper(&names, chrony.as_deref()) {
+        Some(match foreign_keeper(&linux::process_names()) {
             Some(name) => Keeper::Foreign(name),
             None => Keeper::Dsync,
         })
@@ -182,22 +233,27 @@ pub fn detect_keeper() -> Option<Keeper> {
     }
 }
 
-/// `/api/status.rtc`: who keeps the RTC and its offset now (`None` with no keeper to report).
-pub fn status_view(keeper: Option<&str>) -> Option<serde_json::Value> {
-    let keeper = keeper?;
+/// The other time service running now, if any (the controller's probe before a mark).
+pub fn probe_foreign() -> Option<String> {
     #[cfg(target_os = "linux")]
-    let offset = linux::rtc_epoch_s().map(|rtc| rtc_offset_s(rtc, wall_now_ns()));
+    {
+        foreign_keeper(&linux::process_names())
+    }
     #[cfg(not(target_os = "linux"))]
-    let offset: Option<i64> = None;
-    Some(serde_json::json!({ "keeper": keeper, "offset_s": offset }))
+    {
+        None
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn wall_now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
+/// `/api/status.rtc`, read at the request: who keeps the RTC and its offset now (`None`: no RTC
+/// to keep, the field is absent).
+pub fn status_view() -> Option<serde_json::Value> {
+    let keeper = detect_keeper()?;
+    #[cfg(target_os = "linux")]
+    let offset = linux::rtc_offset_now();
+    #[cfg(not(target_os = "linux"))]
+    let offset: Option<i64> = None;
+    Some(serde_json::json!({ "keeper": keeper.name(), "offset_s": offset }))
 }
 
 /// The OS reads the decision needs (Linux only).
@@ -222,33 +278,23 @@ pub mod linux {
             .collect()
     }
 
-    /// chrony's configuration with the files it includes from `/etc/chrony/conf.d` and
-    /// `/etc/chrony/sources.d` (Debian/Ubuntu) — `None` when there is none.
-    pub fn chrony_conf() -> Option<String> {
-        let mut text = String::new();
-        for main in ["/etc/chrony/chrony.conf", "/etc/chrony.conf"] {
-            if let Ok(t) = std::fs::read_to_string(main) {
-                text.push_str(&t);
-                text.push('\n');
-            }
-        }
-        for dir in ["/etc/chrony/conf.d", "/etc/chrony/sources.d"] {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    if let Ok(t) = std::fs::read_to_string(e.path()) {
-                        text.push_str(&t);
-                        text.push('\n');
-                    }
-                }
-            }
-        }
-        (!text.is_empty()).then_some(text)
+    const RTC_EPOCH: &str = "/sys/class/rtc/rtc0/since_epoch";
+
+    /// The RTC's time in seconds since the epoch, `None` when the box has no RTC or it is
+    /// unreadable.
+    pub fn rtc_epoch_s() -> Option<i64> {
+        read_epoch(Path::new(RTC_EPOCH))
     }
 
-    /// The RTC's time in seconds since the epoch (`/sys/class/rtc/rtc0/since_epoch`), `None`
-    /// when the box has no RTC or it is unreadable.
-    pub fn rtc_epoch_s() -> Option<i64> {
-        read_epoch(Path::new("/sys/class/rtc/rtc0/since_epoch"))
+    /// RTC − system clock now. The wall is read AFTER the RTC: a read can wait for the RTC's
+    /// update cycle (ms) and returns the time at its end.
+    pub fn rtc_offset_now() -> Option<i64> {
+        let rtc = rtc_epoch_s()?;
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as i64;
+        Some(super::rtc_offset_s(rtc, wall))
     }
 
     fn read_epoch(path: &Path) -> Option<i64> {
@@ -273,7 +319,6 @@ pub mod linux {
         #[test]
         fn this_process_is_in_the_process_list_237() {
             let names = process_names();
-            assert!(!names.is_empty());
             let me = std::fs::read_to_string("/proc/self/comm").unwrap();
             assert!(names.iter().any(|n| n == me.trim()));
         }

@@ -9,6 +9,8 @@ pub struct LinuxClock {
     original_freq: i64,
     /// dsync#119: the learned read->set latency of a step (`super::step`).
     step_lead: StepLead,
+    /// dsync#237: the clock was marked synchronized; a stop un-marks it.
+    marked: bool,
 }
 
 impl LinuxClock {
@@ -24,12 +26,33 @@ impl LinuxClock {
         Ok(LinuxClock {
             original_freq: tx.freq,
             step_lead: StepLead::default(),
+            marked: false,
         })
     }
 }
 
 /// dsync#119 (1.11.1) -- ns since the epoch as a `timespec` (the nanoseconds always in
 /// `0..1e9`, also before the epoch).
+/// dsync#237 — read the status word, then write the request built from it (`rtc_sync`).
+fn apply_status_request(
+    build: fn(i32) -> crate::rtc_sync::TimexRequest,
+) -> std::result::Result<(), std::io::Error> {
+    let mut query: timex = unsafe { mem::zeroed() };
+    if unsafe { adjtimex(&mut query) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let r = build(query.status);
+    let mut tx: timex = unsafe { mem::zeroed() };
+    tx.modes = r.modes as _;
+    tx.status = r.status;
+    tx.maxerror = r.maxerror as _;
+    tx.esterror = r.esterror as _;
+    if unsafe { adjtimex(&mut tx) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn ns_to_timespec(ns: i64) -> (i64, i64) {
     (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000))
 }
@@ -89,26 +112,11 @@ impl SystemClock for LinuxClock {
 
     /// dsync#237: clear `STA_UNSYNC` (every other status bit kept) with a fresh `maxerror` /
     /// `esterror`, so the kernel's 11-minute RTC sync (`CONFIG_RTC_SYSTOHC`) writes the board
-    /// clock. The frequency word is not touched (`ADJ_FREQUENCY` is not in the modes).
+    /// clock. The frequency word is not touched (`crate::rtc_sync::mark_request`).
     fn mark_synchronized(&mut self) -> Result<()> {
-        let mut query: timex = unsafe { mem::zeroed() };
-        if unsafe { adjtimex(&mut query) } < 0 {
-            return Err(anyhow!(
-                "adjtimex status read failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut tx: timex = unsafe { mem::zeroed() };
-        tx.modes = libc::ADJ_STATUS | libc::ADJ_MAXERROR | libc::ADJ_ESTERROR;
-        tx.status = crate::rtc_sync::synchronized_status(query.status);
-        tx.maxerror = crate::rtc_sync::MARK_MAXERROR_US as _;
-        tx.esterror = crate::rtc_sync::MARK_ESTERROR_US as _;
-        if unsafe { adjtimex(&mut tx) } < 0 {
-            return Err(anyhow!(
-                "adjtimex could not mark the clock synchronized: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        apply_status_request(crate::rtc_sync::mark_request)
+            .map_err(|e| anyhow!("adjtimex could not mark the clock synchronized: {e}"))?;
+        self.marked = true;
         Ok(())
     }
 
@@ -131,6 +139,14 @@ impl Drop for LinuxClock {
         tx.modes = ADJ_FREQUENCY;
         tx.freq = self.original_freq;
         unsafe { adjtimex(&mut tx) };
+        // dsync#237: a stopped dsync no longer vouches for the clock: the kernel's RTC sync ends
+        // now, not ~9 h later when its maxerror runs out.
+        if self.marked {
+            match apply_status_request(crate::rtc_sync::unmark_request) {
+                Ok(()) => log::info!("[RTC] clock marked unsynchronized at stop"),
+                Err(e) => log::warn!("[RTC] marking the clock unsynchronized at stop failed: {e}"),
+            }
+        }
     }
 }
 

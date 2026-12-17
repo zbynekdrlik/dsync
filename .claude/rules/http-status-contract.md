@@ -28,3 +28,8 @@ paths:
 - **Read the request head with ONE deadline** (`read_request_head`, 2 s total): a per-read
   timeout let a client dripping bytes hold one of the 32 connection slots for ~30 min. A split
   request line must still route (a test sends it in two packets).
+- **`/api/status.rtc` (#237) is read per request on the HTTP thread** (`rtc_sync::status_view`:
+  one `/proc` scan for another time service + one sysfs read of
+  `/sys/class/rtc/rtc0/since_epoch`). `ContractSource.rtc` only says the box has an RTC (decided
+  at start); the loop never touches it. No RTC (no rtc0, Windows) = the field is absent. It never
+  changes `health`. A test cannot assume the keeper: a CI runner may run chronyd.

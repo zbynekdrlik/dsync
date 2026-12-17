@@ -1,15 +1,16 @@
-//! dsync#237 — the controller marks the clock synchronized only while it is good, on the minute,
-//! and only once `main` enabled it.
+//! dsync#237 — the controller marks the clock synchronized only while it is good (the reported
+//! [41] lock, PTP live, a confirmed date), on the minute, only once `main` enabled it, and never
+//! while another time service runs.
 
 use super::*;
 use crate::clock::MockSystemClock;
 use crate::traits::{MockNtpSource, MockPtpNetwork};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 type Ctl = PtpController<MockSystemClock, MockPtpNetwork, MockNtpSource>;
 
-/// A legacy-discipline controller (the reported lock is the rate servo's, settable by hand) whose
-/// clock counts its marks; every other clock call panics the mock.
+/// A controller whose clock counts its marks (every other clock call panics the mock).
 fn controller(marks: Arc<AtomicU32>, fail: bool) -> Ctl {
     let mut clock = MockSystemClock::new();
     clock.expect_mark_synchronized().returning(move || {
@@ -20,15 +21,26 @@ fn controller(marks: Arc<AtomicU32>, fail: bool) -> Ctl {
             Ok(())
         }
     });
-    let mut c = PtpController::new(
+    PtpController::new(
         clock,
         MockPtpNetwork::new(),
         MockNtpSource::new(),
         Arc::new(RwLock::new(SyncStatus::default())),
         SystemConfig::default(),
-    );
+    )
+}
+
+fn no_other_service() -> RtcProbe {
+    Box::new(|| None)
+}
+
+/// The legacy discipline (the reported lock is the rate servo's, settable by hand), locked, PTP
+/// live at `now` and the date measured against NTP.
+fn good_legacy(c: &mut Ctl, now: Instant) {
     c.date_sync.enabled = false;
-    c
+    c.rate.is_locked = true;
+    c.last_ptp_packet = now;
+    c.last_ntp_success = Some(now);
 }
 
 fn s(secs: u64) -> Duration {
@@ -39,10 +51,9 @@ fn s(secs: u64) -> Duration {
 fn a_locked_clock_is_marked_at_once_and_every_minute_237() {
     let marks = Arc::new(AtomicU32::new(0));
     let mut c = controller(marks.clone(), false);
-    c.enable_rtc_keeping();
+    c.enable_rtc_keeping(no_other_service());
     let t0 = Instant::now();
-    c.last_ptp_packet = t0;
-    c.rate.is_locked = true;
+    good_legacy(&mut c, t0);
     c.maybe_keep_rtc(t0);
     assert_eq!(marks.load(Ordering::SeqCst), 1);
     for sec in 1..60 {
@@ -63,15 +74,14 @@ fn a_locked_clock_is_marked_at_once_and_every_minute_237() {
 fn an_unlocked_or_stale_clock_is_never_marked_237() {
     let marks = Arc::new(AtomicU32::new(0));
     let mut c = controller(marks.clone(), false);
-    c.enable_rtc_keeping();
+    c.enable_rtc_keeping(no_other_service());
     let t0 = Instant::now();
-    c.last_ptp_packet = t0;
+    good_legacy(&mut c, t0);
     c.rate.is_locked = false;
     c.maybe_keep_rtc(t0);
     assert_eq!(marks.load(Ordering::SeqCst), 0, "no [41], no mark");
     c.rate.is_locked = true;
-    let stale = t0 + s(PTP_TIMEOUT_SECS + 5);
-    c.maybe_keep_rtc(stale);
+    c.maybe_keep_rtc(t0 + s(PTP_TIMEOUT_SECS + 5));
     assert_eq!(
         marks.load(Ordering::SeqCst),
         0,
@@ -80,24 +90,94 @@ fn an_unlocked_or_stale_clock_is_never_marked_237() {
 }
 
 #[test]
+fn a_locked_clock_on_an_unconfirmed_date_is_never_marked_237() {
+    let marks = Arc::new(AtomicU32::new(0));
+    let mut c = controller(marks.clone(), false);
+    c.enable_rtc_keeping(no_other_service());
+    let t0 = Instant::now();
+    good_legacy(&mut c, t0);
+    // The boot reading failed and no NTP reading came since: the wall is the RTC's own date.
+    c.last_ntp_success = None;
+    c.date_sync.restart.boot_outcome = Some("boot NTP failed: the current wall");
+    assert!(!c.date_confirmed());
+    c.maybe_keep_rtc(t0);
+    assert_eq!(marks.load(Ordering::SeqCst), 0);
+    // An NTP reading arrives: the date is confirmed, the clock is marked.
+    c.last_ntp_success = Some(t0);
+    c.maybe_keep_rtc(t0 + s(1));
+    assert_eq!(marks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_phase_lock_gate_decides_under_the_default_discipline_237() {
+    let marks = Arc::new(AtomicU32::new(0));
+    let mut c = controller(marks.clone(), false);
+    c.enable_rtc_keeping(no_other_service());
+    assert!(
+        c.date_sync.enabled,
+        "the default discipline is the phase lock"
+    );
+    let t0 = Instant::now();
+    c.last_ptp_packet = t0;
+    c.last_ntp_success = Some(t0);
+    c.rate.is_locked = true; // the rate servo's lock alone is not [41]
+    c.maybe_keep_rtc(t0);
+    assert_eq!(marks.load(Ordering::SeqCst), 0, "[41] not set: no mark");
+    while !c.date_sync.lock_gate.locked() {
+        c.date_sync.lock_gate.on_window(true, Some(0));
+    }
+    c.maybe_keep_rtc(t0 + s(1));
+    assert_eq!(marks.load(Ordering::SeqCst), 1, "[41] set: marked");
+    c.date_sync.lock_gate.reset();
+    c.maybe_keep_rtc(t0 + s(120));
+    assert_eq!(marks.load(Ordering::SeqCst), 1, "[41] cleared: no renewal");
+}
+
+#[test]
 fn a_controller_main_did_not_enable_never_marks_237() {
     let marks = Arc::new(AtomicU32::new(0));
     let mut c = controller(marks.clone(), false);
     let t0 = Instant::now();
-    c.last_ptp_packet = t0;
-    c.rate.is_locked = true;
+    good_legacy(&mut c, t0);
     c.maybe_keep_rtc(t0);
     c.maybe_keep_rtc(t0 + s(120));
     assert_eq!(marks.load(Ordering::SeqCst), 0);
 }
 
 #[test]
+fn another_time_service_stops_the_marks_while_it_runs_237() {
+    let marks = Arc::new(AtomicU32::new(0));
+    let mut c = controller(marks.clone(), false);
+    let running = Arc::new(Mutex::new(None::<String>));
+    let seen = running.clone();
+    c.enable_rtc_keeping(Box::new(move || seen.lock().unwrap().clone()));
+    let t0 = Instant::now();
+    good_legacy(&mut c, t0);
+    c.maybe_keep_rtc(t0);
+    assert_eq!(marks.load(Ordering::SeqCst), 1);
+    *running.lock().unwrap() = Some("chronyd".into());
+    for sec in [60, 120, 180] {
+        c.last_ptp_packet = t0 + s(sec);
+        c.maybe_keep_rtc(t0 + s(sec));
+    }
+    assert_eq!(marks.load(Ordering::SeqCst), 1, "never while chronyd runs");
+    *running.lock().unwrap() = None;
+    c.last_ptp_packet = t0 + s(240);
+    c.maybe_keep_rtc(t0 + s(240));
+    assert_eq!(
+        marks.load(Ordering::SeqCst),
+        2,
+        "dsync keeps it again once chronyd is gone"
+    );
+}
+
+#[test]
 fn a_failing_mark_is_retried_every_ten_seconds_237() {
     let marks = Arc::new(AtomicU32::new(0));
     let mut c = controller(marks.clone(), true);
-    c.enable_rtc_keeping();
+    c.enable_rtc_keeping(no_other_service());
     let t0 = Instant::now();
-    c.rate.is_locked = true;
+    good_legacy(&mut c, t0);
     for sec in 0..=30 {
         c.last_ptp_packet = t0 + s(sec);
         c.maybe_keep_rtc(t0 + s(sec));
