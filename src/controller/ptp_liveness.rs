@@ -438,7 +438,54 @@ where
     /// adapter, not the untagged LAN the OS lists first). Never while PTP is stale (the #112
     /// re-join owns that), never on a pinned node (the pin decides, #131).
     pub(super) fn maybe_follow_gm_subnet(&mut self, now: Instant) {
-        let _ = now;
+        if self.ptp_liveness.pinned.is_some() || self.ptp_stale_at(now) {
+            return;
+        }
+        let (Some(gm), Some(joined)) = (self.current_sync_source_ip, self.ptp_liveness.joined_ip)
+        else {
+            return;
+        };
+        // Pure, no OS call: the joined NIC's own subnet (looked up once per join) holds the
+        // grandmaster, the normal case on every iteration.
+        if let Some(sub) = self.ptp_liveness.joined_subnet {
+            if sub.prefix > 0 && crate::net::on_subnet(sub.ip, sub.prefix, gm) {
+                return;
+            }
+        }
+        if self
+            .ptp_liveness
+            .gm_follow_look
+            .is_some_and(|at| now.saturating_duration_since(at) < GM_FOLLOW_LOOK_EVERY)
+        {
+            return;
+        }
+        self.ptp_liveness.gm_follow_look = Some(now);
+        let nets = self
+            .ptp_liveness
+            .nets_lookup
+            .unwrap_or(crate::net::local_ipv4_nets)();
+        let Some(target) = crate::net::nic_for_gm(gm, joined, &nets) else {
+            debug!("[NET] the PTP grandmaster {gm} is not on the joined {joined}'s subnet, and no local NIC is");
+            return;
+        };
+        info!(
+            "[NET] the PTP grandmaster {gm} is on the subnet of {target}, not on the joined {joined}: \
+             re-joining PTP there (no pinned interface; dsync#239)"
+        );
+        match self.network.rejoin_at(target) {
+            Ok(outcome) => {
+                let epoch_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.note_rejoined(&outcome, epoch_s);
+            }
+            Err(e) => warn!(
+                "[NET] re-joining PTP on {target} (the grandmaster {gm}'s subnet) failed: {e:#} \
+                 -- staying on {joined}, next look in {}s",
+                GM_FOLLOW_LOOK_EVERY.as_secs()
+            ),
+        }
     }
 
     /// dsync#226 — every loop iteration: is the grandmaster on the pinned NIC's subnet?

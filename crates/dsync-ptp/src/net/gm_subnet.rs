@@ -140,8 +140,24 @@ pub fn local_ipv4_nets() -> Vec<(Ipv4Addr, u8)> {
 /// grandmaster's subnet, or no NIC is. Of several, the longest prefix wins, then the first listed;
 /// a prefix of 0 says nothing about the grandmaster and is skipped.
 pub fn nic_for_gm(gm: Ipv4Addr, joined: Ipv4Addr, nics: &[(Ipv4Addr, u8)]) -> Option<Ipv4Addr> {
-    let _ = (gm, joined, nics);
-    None
+    let on = |ip: Ipv4Addr, prefix: u8| prefix > 0 && on_subnet(ip, prefix, gm);
+    if nics
+        .iter()
+        .any(|&(ip, prefix)| ip == joined && on(ip, prefix))
+    {
+        return None;
+    }
+    let mut best: Option<(Ipv4Addr, u8)> = None;
+    for &(ip, prefix) in nics {
+        let longer = match best {
+            None => true,
+            Some((_, p)) => prefix > p,
+        };
+        if ip != joined && on(ip, prefix) && longer {
+            best = Some((ip, prefix));
+        }
+    }
+    best.map(|(ip, _)| ip)
 }
 
 /// The WARN text (one place, so the log line and its test agree).

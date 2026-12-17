@@ -93,6 +93,25 @@ On a DUAL-HOMED box (e.g. the stream box: rig `Ethernet` 10.77.9.204/24 + mbc `E
 10.77.7.204/24) the PTP receive path must attach BOTH the pcap capture AND the IGMP `224.0.1.129`
 join to the NIC that reaches the grandmaster — not whichever NIC the OS enumerates first.
 
+## An UNPINNED node follows its grandmaster's subnet (#239, v1.35.27)
+
+songs-snv (layout A, one NIC: LAN untagged 10.77.9.26/23 + Dante VLAN 70 adapter 10.77.7.26/24,
+no pin, no allowlist) joined PTP on the LAN — the OS default NIC — and heard the VLAN-tagged PTP
+only through switch flooding.
+
+- `PtpController::maybe_follow_gm_subnet` (every iteration, `controller/ptp_liveness.rs`): unpinned,
+  PTP live, the ALLOWED grandmaster (`current_sync_source_ip`) not on the joined NIC's subnet (the
+  pure check on `joined_subnet`, no OS call) → at most every 30 s list the local NICs
+  (`net::local_ipv4_nets`) and `net::nic_for_gm` picks the one on the grandmaster's subnet (longest
+  prefix; prefix 0 says nothing) → `PtpNetwork::rejoin_at(ip)` → `note_rejoined`.
+- `rejoin_at` (trait default `Err`): Linux = the interface carrying `ip` (`join_on`, the #112 tail);
+  Npcap = `device_with_ip` + `reopen`. Both refuse on a pinned path and look up BEFORE closing.
+- After the move the home address is the grandmaster's NIC, so stale re-joins stay there. A fresh
+  start still opens on the OS default and moves seconds after the first grandmaster message: a
+  switch that never floods the VLAN's multicast to the LAN side would keep a fresh start deaf
+  (none on the fleet; the pin is the cure).
+- The in-process follower (`follower.rs`) does not follow yet; only the service does.
+
 ## Where the pieces live
 
 - `net::get_default_interface()` — first non-wireless bindable IPv4 NIC (the OS default). This is the
