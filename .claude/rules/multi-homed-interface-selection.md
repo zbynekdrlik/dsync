@@ -114,9 +114,15 @@ only through switch flooding.
   took), never `current_sync_source_ip` (any time message's sender: a secondary port, a PTPv2
   clock under an empty allowlist would pull the node away).
 - A move is pending until a time message is heard there; PTP stale first = that NIC is deaf, it
-  goes on `gm_follow_refused` for the process (else: a 10 s outage every 30 s, #112 taking the old
-  home back each time). The move drops what was measured on the old path (`pending_syncs`, the
-  open window, the latency level), never `D` or the servo.
+  goes on `gm_follow_refused` for 10 min, doubling per failure up to 2 h (else: a 10 s outage every
+  30 s, #112 taking the old home back each time; a whole-process refusal would strand a NIC that
+  was only settling at boot or through a failover). The move drops what was measured on the old
+  path (`pending_syncs`, the open window, the delay floor, the latency level, the rate servo's
+  last offset, a step's phase probe), never `D` or the integrator. An engaged core then sees one
+  level shift of `e` = the two paths' latency difference: the PI retires it (the freq-step and
+  excursion detectors reject level shifts); beyond 150 µs it drops [41] once.
+- `followed_gm_ip` is cleared at the PTP offline edge and when a fallback source is followed: the
+  grandmaster PTP returns with names itself by its first followed Sync.
 - The move is recorded in `/status.rejoin` like a #112 re-join, and Npcap's `rejoin_at` lists the
   devices and opens the capture on the loop thread (a one-off per move, hundreds of ms worst
   case). With an over-broad `gm_allowlist` the trusted-subnet rule (#1073) and this follow can

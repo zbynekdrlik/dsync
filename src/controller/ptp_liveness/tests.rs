@@ -1182,14 +1182,16 @@ fn a_move_that_hears_nothing_is_never_repeated_239() {
     // Nothing heard on the Dante NIC: PTP goes stale, the #112 re-join takes the LAN back.
     let stale = t0 + Duration::from_secs(PTP_TIMEOUT_SECS + 1);
     c.maybe_follow_gm_subnet(stale);
-    assert_eq!(c.ptp_liveness.gm_follow_refused, vec![SONGS_DANTE]);
+    assert_eq!(c.ptp_liveness.gm_follow_refused.len(), 1);
+    assert_eq!(c.ptp_liveness.gm_follow_refused[0].ip, SONGS_DANTE);
+    assert_eq!(c.ptp_liveness.gm_follow_refused[0].failures, 1);
     let outcome = c
         .network
         .rejoin(crate::traits::TrustedPtp::Silent)
         .expect("rejoin");
     c.note_rejoined(&outcome, 0);
-    // PTP flows again on the LAN (flooding): never moved to the deaf NIC again.
-    for s in 20..400 {
+    // PTP flows again on the LAN (flooding): not moved to the deaf NIC within its 10 min.
+    for s in 20..590 {
         let at = t0 + Duration::from_secs(s);
         c.last_ptp_packet = at;
         c.maybe_follow_gm_subnet(at);
@@ -1218,6 +1220,7 @@ fn a_move_that_hears_ptp_is_kept_and_its_measurement_restarts_239() {
         c.pending_syncs.is_empty(),
         "a LAN Sync never pairs with a Dante Follow_Up"
     );
+    assert_eq!(c.rate.last_offset_us, None, "no rate across two paths");
     // A time message on the Dante NIC: the move is confirmed.
     c.last_ptp_packet = t0 + Duration::from_secs(1);
     c.maybe_follow_gm_subnet(t0 + Duration::from_secs(1));
@@ -1255,4 +1258,52 @@ fn no_nic_on_the_grandmasters_subnet_is_warned_once_and_looked_at_every_thirty_s
     c.last_ptp_packet = t0 + Duration::from_secs(10);
     c.maybe_follow_gm_subnet(t0 + Duration::from_secs(10));
     assert_eq!(c.ptp_liveness.gm_follow_look, Some(t0), "not before 30 s");
+}
+
+#[test]
+fn a_nic_deaf_once_is_tried_again_after_its_backoff_and_kept_when_it_hears_239() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().returning(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(dante_outcome())
+    });
+    let (mut c, _st) = songs_snv(net);
+    let t0 = c.last_ptp_packet;
+    c.maybe_follow_gm_subnet(t0);
+    // Deaf: refused (the #112 re-join back to the LAN is modelled by the joined address).
+    c.maybe_follow_gm_subnet(t0 + Duration::from_secs(PTP_TIMEOUT_SECS + 1));
+    c.set_ptp_interface(None, "\\Device\\NPF_{LAN}", SONGS_LAN);
+    let back = t0 + Duration::from_secs(20);
+    c.last_ptp_packet = back;
+    c.maybe_follow_gm_subnet(back);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "refused for 10 min");
+    // After the backoff it is tried again, and this time it hears PTP: kept.
+    let later = t0 + Duration::from_secs(PTP_TIMEOUT_SECS + 1) + GM_FOLLOW_REFUSE_FIRST;
+    c.last_ptp_packet = later;
+    c.maybe_follow_gm_subnet(later);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    c.last_ptp_packet = later + Duration::from_secs(1);
+    c.maybe_follow_gm_subnet(later + Duration::from_secs(1));
+    assert!(c.ptp_liveness.gm_follow_pending.is_none());
+    assert_eq!(c.ptp_liveness.joined_ip, Some(SONGS_DANTE));
+}
+
+#[test]
+fn the_deaf_nic_backoff_doubles_to_two_hours_239() {
+    assert_eq!(refuse_for(1), Duration::from_secs(600));
+    assert_eq!(refuse_for(2), Duration::from_secs(1200));
+    assert_eq!(refuse_for(3), Duration::from_secs(2400));
+    assert_eq!(refuse_for(4), Duration::from_secs(4800));
+    assert_eq!(refuse_for(5), GM_FOLLOW_REFUSE_MAX);
+    assert_eq!(refuse_for(40), GM_FOLLOW_REFUSE_MAX);
+}
+
+#[test]
+fn the_offline_edge_forgets_the_followed_grandmaster_239() {
+    let (mut c, _st) = controller(MockPtpNetwork::new());
+    c.followed_gm_ip = Some(SNV_GM);
+    c.on_ptp_offline_edge();
+    assert_eq!(c.followed_gm_ip, None);
 }

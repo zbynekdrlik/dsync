@@ -75,14 +75,34 @@ pub(super) struct PtpLiveness {
     pub(super) gm_follow_look: Option<Instant>,
     /// dsync#239: the address moved to and when, until a time message is heard there.
     pub(super) gm_follow_pending: Option<(Ipv4Addr, Instant)>,
-    /// dsync#239: addresses a move heard nothing on (PTP went stale first): never moved to
-    /// again in this process, or a deaf NIC would cost a 10 s outage every 30 s.
-    pub(super) gm_follow_refused: Vec<Ipv4Addr>,
+    /// dsync#239: addresses a move heard nothing on (PTP went stale first), each with when it
+    /// may be tried again and how often it failed: a deaf NIC would otherwise cost a 10 s outage
+    /// every 30 s; a NIC that was only settling (boot, a grandmaster failover) is tried again.
+    pub(super) gm_follow_refused: Vec<RefusedNic>,
     /// dsync#239: the grandmaster address the "no NIC on its subnet" WARN was given for.
     pub(super) gm_follow_none_warned: Option<Ipv4Addr>,
     /// dsync#239: how the local addresses are listed; `None` = the OS
     /// (`net::local_ipv4_nets`). A test sets its own.
     pub(super) nets_lookup: Option<NetsLookup>,
+}
+
+/// dsync#239 — a NIC a move heard nothing on: not tried again before `until`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RefusedNic {
+    pub ip: Ipv4Addr,
+    pub until: Instant,
+    pub failures: u32,
+}
+
+/// dsync#239 — the first wait before a deaf NIC is tried again, doubled per failure up to
+/// [`GM_FOLLOW_REFUSE_MAX`].
+pub(super) const GM_FOLLOW_REFUSE_FIRST: Duration = Duration::from_secs(600);
+pub(super) const GM_FOLLOW_REFUSE_MAX: Duration = Duration::from_secs(7200);
+
+/// dsync#239 — the wait after the `failures`-th deaf move (1-based).
+pub(super) fn refuse_for(failures: u32) -> Duration {
+    let doubled = GM_FOLLOW_REFUSE_FIRST.saturating_mul(1u32 << failures.saturating_sub(1).min(8));
+    doubled.min(GM_FOLLOW_REFUSE_MAX)
 }
 
 /// dsync#239 — how the local IPv4 addresses and their prefixes are listed.
@@ -452,11 +472,24 @@ where
                 info!("[NET] PTP flows on {target} (the grandmaster's subnet)");
                 self.ptp_liveness.gm_follow_pending = None;
             } else if self.ptp_stale_at(now) {
+                let refused = &mut self.ptp_liveness.gm_follow_refused;
+                let failures = refused
+                    .iter()
+                    .find(|r| r.ip == target)
+                    .map_or(1, |r| r.failures + 1);
+                let wait = refuse_for(failures);
+                refused.retain(|r| r.ip != target);
+                refused.push(RefusedNic {
+                    ip: target,
+                    until: now + wait,
+                    failures,
+                });
                 warn!(
-                    "[NET] no PTP on {target} after moving there for the grandmaster's subnet: it \
-                     is not moved to again until a restart (pin the NIC with system.interface)"
+                    "[NET] no PTP on {target} after moving there for the grandmaster's subnet \
+                     (failure {failures}): not tried again for {} min (pin the NIC with \
+                     system.interface if this repeats)",
+                    wait.as_secs() / 60
                 );
-                self.ptp_liveness.gm_follow_refused.push(target);
                 self.ptp_liveness.gm_follow_pending = None;
             }
         }
@@ -484,7 +517,13 @@ where
             return;
         }
         self.ptp_liveness.gm_follow_look = Some(now);
-        let refused = &self.ptp_liveness.gm_follow_refused;
+        let refused: Vec<Ipv4Addr> = self
+            .ptp_liveness
+            .gm_follow_refused
+            .iter()
+            .filter(|r| now < r.until)
+            .map(|r| r.ip)
+            .collect();
         let nets: Vec<(Ipv4Addr, u8)> = self
             .ptp_liveness
             .nets_lookup
@@ -496,7 +535,7 @@ where
             // Once per grandmaster address: a node with no NIC on its subnet hears it by routing
             // or flooding only, which a pin cannot fix either.
             if self.ptp_liveness.gm_follow_none_warned != Some(gm) {
-                warn!("[NET] the PTP grandmaster {gm} is not on the joined {joined}'s subnet, and no usable local NIC is: PTP reaches this node only by flooding");
+                warn!("[NET] the PTP grandmaster {gm} is not on the joined {joined}'s subnet, and no usable local NIC is (refused for now: {refused:?}): PTP reaches this node only by flooding");
                 self.ptp_liveness.gm_follow_none_warned = Some(gm);
             }
             return;
@@ -530,10 +569,16 @@ where
     fn after_receive_path_moved(&mut self) {
         self.pending_syncs.clear();
         self.sample_window.clear();
+        // The open window, the delay floor and the latency level (`drop_window`).
         self.date_sync.drop_window();
         self.date_sync.pending_median_ns = None;
+        self.date_sync.pending_provisional = false;
+        self.date_sync.pending_fit = None;
         self.date_sync.fresh_window = false;
-        self.date_sync.latency.reset();
+        // A step's phase probe would read the path's latency change as the step's jump.
+        self.date_sync.step_phase_ref = None;
+        // The rate servo differentiates the offset: never across two paths.
+        self.rate.reset_measurement();
         self.prev_t1_ns = 0;
         self.prev_t2_ns = 0;
     }
