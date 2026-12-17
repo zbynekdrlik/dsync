@@ -59,9 +59,17 @@ pub const STA_UNSYNC: i32 = 0x0040;
 /// Process names (`/proc/<pid>/comm`) of time services that own the clock's sync status and the
 /// RTC. Any running one wins: chrony sets `STA_UNSYNC` itself while it is unsynchronized and
 /// tracks the RTC with `rtcfile` (the kernel's writes would break that), timesyncd and ntpd mark
-/// the clock themselves, ptpd disciplines it. ntpsec's daemon is `ntpd` too. The fleet's
+/// the clock themselves, ptpd / linuxptp discipline it. ntpsec's daemon is `ntpd` too. The fleet's
 /// installer disables chrony, ntpd and timesyncd.
-const FOREIGN: [&str; 5] = ["chronyd", "ntpd", "systemd-timesyn", "ptpd", "ptpd2"];
+const FOREIGN: [&str; 7] = [
+    "chronyd",
+    "ntpd",
+    "systemd-timesyn",
+    "ptpd",
+    "ptpd2",
+    "ptp4l",
+    "phc2sys",
+];
 
 /// Who keeps the RTC on this box.
 #[derive(Debug, Clone, PartialEq, Eq)]

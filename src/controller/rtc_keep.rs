@@ -31,10 +31,15 @@ where
     /// DATE confirmed by the last NTP reading ([41] measures the phase against `D`, which a
     /// failed boot reading leaves on the RTC's own date; on a follower the reading is against
     /// the master, i.e. the fleet date the RTC should carry).
+    ///
+    /// The reading must be fresh too (the node's own NTP staleness window): a box whose upstream
+    /// died stops vouching. A follower vouches for the FLEET date (its reading is against the
+    /// master): a master on a wrong date is the master's own check, which refuses it.
     fn rtc_clock_good(&self, now: Instant) -> bool {
         self.reported_lock()
             && !self.ptp_stale_at(now)
             && crate::rtc_sync::date_confirmed(self.last_ntp_offset_us)
+            && !self.ntp_measurement_is_stale()
     }
 
     /// Every loop iteration: on the schedule, ask whether another time service runs, and if

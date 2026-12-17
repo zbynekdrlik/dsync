@@ -20,7 +20,9 @@ paths:
   the RTC's own wrong date (on the master too: it builds its authority from that wall). Vouch only
   while the LAST NTP reading found the wall within 5 s (`rtc_sync::date_confirmed`,
   `last_ntp_offset_us` recorded in `record_ntp_success` BEFORE its correction): a state such as
-  "on the fleet line" or "a reading exists" is not a measurement of the date.
+  "on the fleet line" or "a reading exists" is not a measurement of the date. The reading must
+  also be fresh (`ntp_measurement_is_stale`). A follower's reading is against the master, so it
+  vouches for the FLEET date: a master on a wrong date is refused by the master's own reading.
 - **Any running chronyd / ntpd / timesyncd / ptpd owns the status**, not only chrony with `rtcsync`:
   chrony sets `STA_UNSYNC` itself while unsynchronized (the two would fight every minute) and
   `rtcfile` tracking breaks under the kernel's writes. Probed every 60 s on the `rtc-keeper`

@@ -555,6 +555,9 @@ fn run_sync_loop(
     match &rtc_keeper {
         Some(_) => {
             let other_service = dsync::rtc_sync::spawn_keeper_watch();
+            if let Some(name) = other_service.lock().ok().and_then(|s| s.clone()) {
+                info!("[RTC] {name} runs at start: the board clock is left to it while it runs");
+            }
             controller.enable_rtc_keeping(Box::new(move || {
                 other_service.lock().map(|s| s.clone()).unwrap_or(None)
             }));

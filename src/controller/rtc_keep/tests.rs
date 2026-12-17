@@ -115,6 +115,24 @@ fn a_locked_clock_on_an_unconfirmed_date_is_never_marked_237() {
 }
 
 #[test]
+fn a_stale_ntp_reading_stops_the_marks_237() {
+    let marks = Arc::new(AtomicU32::new(0));
+    let mut c = controller(marks.clone(), false);
+    c.enable_rtc_keeping(no_other_service());
+    let t0 = Instant::now();
+    good_legacy(&mut c, t0);
+    c.last_ntp_success = Some(Instant::now());
+    c.maybe_keep_rtc(t0);
+    assert_eq!(marks.load(Ordering::SeqCst), 1, "a fresh reading: marked");
+    // The upstream died an hour ago: the last reading no longer vouches for the date.
+    c.last_ntp_success = Some(Instant::now() - Duration::from_secs(3600));
+    assert!(c.ntp_measurement_is_stale());
+    c.last_ptp_packet = t0 + s(60);
+    c.maybe_keep_rtc(t0 + s(60));
+    assert_eq!(marks.load(Ordering::SeqCst), 1, "stale: no renewal");
+}
+
+#[test]
 fn an_ntp_success_records_the_reading_that_confirms_the_date_237() {
     let marks = Arc::new(AtomicU32::new(0));
     let mut c = controller(marks, false);
