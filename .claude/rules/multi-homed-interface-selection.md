@@ -110,6 +110,17 @@ only through switch flooding.
   start still opens on the OS default and moves seconds after the first grandmaster message: a
   switch that never floods the VLAN's multicast to the LAN side would keep a fresh start deaf
   (none on the fleet; the pin is the cure).
+- The address is the FOLLOWED grandmaster's (`followed_gm_ip`, set by a Sync the port lock
+  took), never `current_sync_source_ip` (any time message's sender: a secondary port, a PTPv2
+  clock under an empty allowlist would pull the node away).
+- A move is pending until a time message is heard there; PTP stale first = that NIC is deaf, it
+  goes on `gm_follow_refused` for the process (else: a 10 s outage every 30 s, #112 taking the old
+  home back each time). The move drops what was measured on the old path (`pending_syncs`, the
+  open window, the latency level), never `D` or the servo.
+- The move is recorded in `/status.rejoin` like a #112 re-join, and Npcap's `rejoin_at` lists the
+  devices and opens the capture on the loop thread (a one-off per move, hundreds of ms worst
+  case). With an over-broad `gm_allowlist` the trusted-subnet rule (#1073) and this follow can
+  pick different NICs: narrow the list (the rule already warns).
 - The in-process follower (`follower.rs`) does not follow yet; only the service does.
 
 ## Where the pieces live

@@ -666,6 +666,11 @@ where
     port_lock: dsync_ptp::sync_port::PortLock,
     /// IP address of the device sending PTP Sync messages (for display in tray app)
     current_sync_source_ip: Option<std::net::Ipv4Addr>,
+    /// dsync#239: the source address of the packet being handled (set before the dispatch).
+    rx_source_ip: Option<std::net::Ipv4Addr>,
+    /// dsync#239: the address of the grandmaster port this node FOLLOWS (a Sync the port lock
+    /// took), never just any time message's sender: the subnet an unpinned node moves to.
+    followed_gm_ip: Option<std::net::Ipv4Addr>,
     /// dsync#129 — the last Sync's header identity (version, subdomain, source UUID):
     /// logged on a change and published on `/status`, report-only.
     current_ptp_sender: Option<PtpSender>,
@@ -1011,6 +1016,8 @@ where
             current_sync_source: None,
             port_lock: dsync_ptp::sync_port::PortLock::default(),
             current_sync_source_ip: None,
+            rx_source_ip: None,
+            followed_gm_ip: None,
             current_ptp_sender: None,
             gm_allowlist,
             gm_resolver,
@@ -2312,6 +2319,7 @@ where
             Err(_) => return Ok(()),
         };
 
+        self.rx_source_ip = source_ip;
         match header.message_type {
             PtpV1Control::Sync => self.handle_sync_message(&header, &buf[..size], t2),
             PtpV1Control::FollowUp => self.handle_followup_message(&header, &buf[..size], t2),
@@ -2357,6 +2365,10 @@ where
                 self.date_sync.latency.reset();
             }
             PortVerdict::First | PortVerdict::Followed | PortVerdict::OtherClock { .. } => {}
+        }
+        // dsync#239: a Sync this node follows names the grandmaster's address.
+        if self.rx_source_ip.is_some() {
+            self.followed_gm_ip = self.rx_source_ip;
         }
         // Check if Sync source changed (different device sending PTP)
         let source_uuid = header.source_uuid;
@@ -3706,6 +3718,57 @@ mod tests {
             "the site's grandmaster must be adopted"
         );
         assert_eq!(controller.gm_dropped_since_accepted, 0);
+    }
+
+    /// dsync#239: the followed grandmaster's address comes from a Sync the port lock took, and
+    /// only from it: a Follow_Up (or any other time message) from elsewhere never moves it.
+    #[test]
+    fn a_followed_sync_names_the_grandmaster_address_239() {
+        let gm_ip: std::net::Ipv4Addr = "10.77.7.104".parse().unwrap();
+        let other: std::net::Ipv4Addr = "10.77.9.50".parse().unwrap();
+        let sync_pkt = make_sync_pkt([0x00, 0x1d, 0xc1, 0x08, 0x02, 0x14], 0);
+        let mut fup = vec![0u8; FOLLOW_UP_LEN];
+        fup[1] = 1;
+        fup[32] = 0x02; // control = Follow_Up
+        fup[22..28].copy_from_slice(&[0x00, 0x1d, 0xc1, 0x08, 0x02, 0x99]);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_000_000_000);
+        let mut mock_net = MockPtpNetwork::new();
+        let mut seq = mockall::Sequence::new();
+        mock_net
+            .expect_recv_packet()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(move || Ok(Some((sync_pkt.clone(), SYNC_LEN, t2, Some(gm_ip)))));
+        mock_net
+            .expect_recv_packet()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(move || Ok(Some((fup.clone(), FOLLOW_UP_LEN, t2, Some(other)))));
+        mock_net.expect_recv_packet().returning(|| Ok(None));
+        let mut config = SystemConfig::default();
+        config.filters.calibration_samples = 0;
+        config.filters.warmup_secs = 0.0;
+        let mut controller = PtpController::new(
+            MockSystemClock::new(),
+            mock_net,
+            MockNtpSource::new(),
+            Arc::new(RwLock::new(SyncStatus::default())),
+            config,
+        );
+        assert_eq!(controller.followed_gm_ip, None);
+        controller.process_loop_iteration().unwrap();
+        assert_eq!(controller.followed_gm_ip, Some(gm_ip));
+        controller.process_loop_iteration().unwrap();
+        assert_eq!(
+            controller.current_sync_source_ip,
+            Some(other),
+            "any time message"
+        );
+        assert_eq!(
+            controller.followed_gm_ip,
+            Some(gm_ip),
+            "only a followed Sync"
+        );
     }
 
     /// dsync#217: a dead name beside a working literal entry is a warning, never a lost clock

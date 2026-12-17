@@ -434,6 +434,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rejoin_at_whose_open_fails_leaves_no_sockets_239() {
+        let dante = Ipv4Addr::new(10, 77, 7, 26);
+        let mut sockets = ScriptedSockets::default();
+        sockets.carrying.insert(dante, "enp2s0.70".to_string());
+        let mut net = joined(sockets);
+        net.factory.fail_port = Some(320);
+        assert!(net.rejoin_at(dante).is_err());
+        assert_eq!(
+            net.interface(),
+            None,
+            "closed first, the new pair did not open"
+        );
+        assert_eq!(net.recv_packet().expect("recv"), None);
+    }
+
+    #[test]
     fn a_pinned_path_never_rejoins_at_another_address_239() {
         let dante = Ipv4Addr::new(10, 77, 7, 26);
         let mut sockets = ScriptedSockets::default();

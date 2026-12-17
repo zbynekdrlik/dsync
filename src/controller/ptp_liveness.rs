@@ -73,6 +73,13 @@ pub(super) struct PtpLiveness {
     pub(super) gm_subnet: crate::net::GmSubnetGuard,
     /// dsync#239: the last look for a NIC on the grandmaster's subnet (unpinned, off-subnet).
     pub(super) gm_follow_look: Option<Instant>,
+    /// dsync#239: the address moved to and when, until a time message is heard there.
+    pub(super) gm_follow_pending: Option<(Ipv4Addr, Instant)>,
+    /// dsync#239: addresses a move heard nothing on (PTP went stale first): never moved to
+    /// again in this process, or a deaf NIC would cost a 10 s outage every 30 s.
+    pub(super) gm_follow_refused: Vec<Ipv4Addr>,
+    /// dsync#239: the grandmaster address the "no NIC on its subnet" WARN was given for.
+    pub(super) gm_follow_none_warned: Option<Ipv4Addr>,
     /// dsync#239: how the local addresses are listed; `None` = the OS
     /// (`net::local_ipv4_nets`). A test sets its own.
     pub(super) nets_lookup: Option<NetsLookup>,
@@ -438,11 +445,28 @@ where
     /// adapter, not the untagged LAN the OS lists first). Never while PTP is stale (the #112
     /// re-join owns that), never on a pinned node (the pin decides, #131).
     pub(super) fn maybe_follow_gm_subnet(&mut self, now: Instant) {
-        if self.ptp_liveness.pinned.is_some() || self.ptp_stale_at(now) {
+        // A move is judged first: heard there = done; stale before = that NIC is deaf (the #112
+        // re-join takes the old home back) and is never chosen again in this process.
+        if let Some((target, at)) = self.ptp_liveness.gm_follow_pending {
+            if self.last_ptp_packet > at {
+                info!("[NET] PTP flows on {target} (the grandmaster's subnet)");
+                self.ptp_liveness.gm_follow_pending = None;
+            } else if self.ptp_stale_at(now) {
+                warn!(
+                    "[NET] no PTP on {target} after moving there for the grandmaster's subnet: it \
+                     is not moved to again until a restart (pin the NIC with system.interface)"
+                );
+                self.ptp_liveness.gm_follow_refused.push(target);
+                self.ptp_liveness.gm_follow_pending = None;
+            }
+        }
+        if self.ptp_liveness.pinned.is_some()
+            || self.ptp_stale_at(now)
+            || self.ptp_liveness.gm_follow_pending.is_some()
+        {
             return;
         }
-        let (Some(gm), Some(joined)) = (self.current_sync_source_ip, self.ptp_liveness.joined_ip)
-        else {
+        let (Some(gm), Some(joined)) = (self.followed_gm_ip, self.ptp_liveness.joined_ip) else {
             return;
         };
         // Pure, no OS call: the joined NIC's own subnet (looked up once per join) holds the
@@ -460,12 +484,21 @@ where
             return;
         }
         self.ptp_liveness.gm_follow_look = Some(now);
-        let nets = self
+        let refused = &self.ptp_liveness.gm_follow_refused;
+        let nets: Vec<(Ipv4Addr, u8)> = self
             .ptp_liveness
             .nets_lookup
-            .unwrap_or(crate::net::local_ipv4_nets)();
+            .unwrap_or(crate::net::local_ipv4_nets)()
+        .into_iter()
+        .filter(|(ip, _)| !refused.contains(ip))
+        .collect();
         let Some(target) = crate::net::nic_for_gm(gm, joined, &nets) else {
-            debug!("[NET] the PTP grandmaster {gm} is not on the joined {joined}'s subnet, and no local NIC is");
+            // Once per grandmaster address: a node with no NIC on its subnet hears it by routing
+            // or flooding only, which a pin cannot fix either.
+            if self.ptp_liveness.gm_follow_none_warned != Some(gm) {
+                warn!("[NET] the PTP grandmaster {gm} is not on the joined {joined}'s subnet, and no usable local NIC is: PTP reaches this node only by flooding");
+                self.ptp_liveness.gm_follow_none_warned = Some(gm);
+            }
             return;
         };
         info!(
@@ -479,6 +512,8 @@ where
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 self.note_rejoined(&outcome, epoch_s);
+                self.ptp_liveness.gm_follow_pending = Some((target, now));
+                self.after_receive_path_moved();
             }
             Err(e) => warn!(
                 "[NET] re-joining PTP on {target} (the grandmaster {gm}'s subnet) failed: {e:#} \
@@ -486,6 +521,21 @@ where
                 GM_FOLLOW_LOOK_EVERY.as_secs()
             ),
         }
+    }
+
+    /// dsync#239 — the receive path moved while PTP flows: what is pending was stamped on the
+    /// old path (another NIC, another latency), so a Sync from there is never paired with a
+    /// Follow_Up from here and the open window holds only one path. `D`, the servo and the
+    /// learned frequency are kept (the clock did not move).
+    fn after_receive_path_moved(&mut self) {
+        self.pending_syncs.clear();
+        self.sample_window.clear();
+        self.date_sync.drop_window();
+        self.date_sync.pending_median_ns = None;
+        self.date_sync.fresh_window = false;
+        self.date_sync.latency.reset();
+        self.prev_t1_ns = 0;
+        self.prev_t2_ns = 0;
     }
 
     /// dsync#226 — every loop iteration: is the grandmaster on the pinned NIC's subnet?

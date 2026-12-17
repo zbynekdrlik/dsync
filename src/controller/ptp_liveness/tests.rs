@@ -1062,7 +1062,7 @@ fn songs_snv(net: MockPtpNetwork) -> (TestController, Arc<RwLock<SyncStatus>>) {
     c.ptp_liveness.prefix_lookup = Some(songs_snv_prefix);
     c.ptp_liveness.nets_lookup = Some(songs_snv_nets);
     c.set_ptp_interface(None, "\\Device\\NPF_{LAN}", SONGS_LAN);
-    c.current_sync_source_ip = Some(SNV_GM);
+    c.followed_gm_ip = Some(SNV_GM);
     c.last_ptp_packet = Instant::now();
     (c, st)
 }
@@ -1119,14 +1119,19 @@ fn a_stale_node_or_one_on_the_subnet_or_without_a_grandmaster_stays_239() {
     let t0 = c.last_ptp_packet;
     // PTP stale: the #112 re-join owns that.
     c.maybe_follow_gm_subnet(t0 + Duration::from_secs(PTP_TIMEOUT_SECS + 5));
-    // No grandmaster heard.
-    c.current_sync_source_ip = None;
+    // No grandmaster followed.
+    c.followed_gm_ip = None;
     c.maybe_follow_gm_subnet(t0);
     // A grandmaster on the joined (LAN) subnet.
-    c.current_sync_source_ip = Some(Ipv4Addr::new(10, 77, 8, 1));
+    c.followed_gm_ip = Some(Ipv4Addr::new(10, 77, 8, 1));
     c.maybe_follow_gm_subnet(t0);
     // A grandmaster no local NIC is on.
-    c.current_sync_source_ip = Some(Ipv4Addr::new(192, 168, 50, 1));
+    c.followed_gm_ip = Some(Ipv4Addr::new(192, 168, 50, 1));
+    c.maybe_follow_gm_subnet(t0);
+    // Another sender of time messages (a secondary port, a PTPv2 clock) is not the followed
+    // grandmaster: it never pulls the node anywhere.
+    c.followed_gm_ip = None;
+    c.current_sync_source_ip = Some(SNV_GM);
     c.maybe_follow_gm_subnet(t0);
 }
 
@@ -1151,4 +1156,103 @@ fn a_failed_follow_is_tried_again_after_thirty_seconds_239() {
         Some(SONGS_LAN),
         "a failure keeps the join"
     );
+}
+
+#[test]
+fn a_move_that_hears_nothing_is_never_repeated_239() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().returning(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(dante_outcome())
+    });
+    net.expect_rejoin().returning(|_| {
+        Ok(RejoinOutcome {
+            iface: "\\Device\\NPF_{LAN}".to_string(),
+            ip: SONGS_LAN,
+            changed: true,
+            pinned_name: None,
+        })
+    });
+    let (mut c, _st) = songs_snv(net);
+    let t0 = c.last_ptp_packet;
+    c.maybe_follow_gm_subnet(t0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Nothing heard on the Dante NIC: PTP goes stale, the #112 re-join takes the LAN back.
+    let stale = t0 + Duration::from_secs(PTP_TIMEOUT_SECS + 1);
+    c.maybe_follow_gm_subnet(stale);
+    assert_eq!(c.ptp_liveness.gm_follow_refused, vec![SONGS_DANTE]);
+    let outcome = c
+        .network
+        .rejoin(crate::traits::TrustedPtp::Silent)
+        .expect("rejoin");
+    c.note_rejoined(&outcome, 0);
+    // PTP flows again on the LAN (flooding): never moved to the deaf NIC again.
+    for s in 20..400 {
+        let at = t0 + Duration::from_secs(s);
+        c.last_ptp_packet = at;
+        c.maybe_follow_gm_subnet(at);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_move_that_hears_ptp_is_kept_and_its_measurement_restarts_239() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at()
+        .times(1)
+        .returning(|_| Ok(dante_outcome()));
+    let (mut c, _st) = songs_snv(net);
+    let t0 = c.last_ptp_packet;
+    c.pending_syncs.insert(
+        7,
+        PendingSync {
+            rx_time_sys: SystemTime::now(),
+            source_uuid: [0; 6],
+            source_port: 1,
+        },
+    );
+    c.maybe_follow_gm_subnet(t0);
+    assert!(
+        c.pending_syncs.is_empty(),
+        "a LAN Sync never pairs with a Dante Follow_Up"
+    );
+    // A time message on the Dante NIC: the move is confirmed.
+    c.last_ptp_packet = t0 + Duration::from_secs(1);
+    c.maybe_follow_gm_subnet(t0 + Duration::from_secs(1));
+    assert!(c.ptp_liveness.gm_follow_pending.is_none());
+    assert!(c.ptp_liveness.gm_follow_refused.is_empty());
+}
+
+#[test]
+fn an_unknown_joined_prefix_still_finds_the_grandmasters_nic_239() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at()
+        .withf(|ip| *ip == SONGS_DANTE)
+        .times(1)
+        .returning(|_| Ok(dante_outcome()));
+    let (mut c, _st) = songs_snv(net);
+    // The OS did not list the joined address's prefix: no pure on-subnet answer.
+    c.ptp_liveness.joined_subnet = None;
+    c.maybe_follow_gm_subnet(c.last_ptp_packet);
+    assert_eq!(c.ptp_liveness.joined_ip, Some(SONGS_DANTE));
+}
+
+#[test]
+fn no_nic_on_the_grandmasters_subnet_is_warned_once_and_looked_at_every_thirty_seconds_239() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().times(0);
+    let (mut c, _st) = songs_snv(net);
+    c.followed_gm_ip = Some(Ipv4Addr::new(192, 168, 50, 1));
+    let t0 = c.last_ptp_packet;
+    c.maybe_follow_gm_subnet(t0);
+    assert_eq!(
+        c.ptp_liveness.gm_follow_none_warned,
+        Some(Ipv4Addr::new(192, 168, 50, 1))
+    );
+    assert_eq!(c.ptp_liveness.gm_follow_look, Some(t0));
+    c.last_ptp_packet = t0 + Duration::from_secs(10);
+    c.maybe_follow_gm_subnet(t0 + Duration::from_secs(10));
+    assert_eq!(c.ptp_liveness.gm_follow_look, Some(t0), "not before 30 s");
 }
