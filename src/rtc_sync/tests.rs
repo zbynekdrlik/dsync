@@ -169,3 +169,26 @@ fn the_spelled_out_bits_are_the_kernels_237() {
     assert_eq!(ADJ_STATUS, libc::ADJ_STATUS as u32);
     assert_eq!(STA_UNSYNC, libc::STA_UNSYNC);
 }
+
+#[test]
+fn only_a_reading_within_five_seconds_confirms_the_date_237() {
+    assert!(!date_confirmed(None));
+    assert!(date_confirmed(Some(0)));
+    assert!(
+        date_confirmed(Some(-1_500_000)),
+        "a day's drift before the nightly step"
+    );
+    assert!(date_confirmed(Some(DATE_CONFIRM_BOUND_US)));
+    assert!(!date_confirmed(Some(DATE_CONFIRM_BOUND_US + 1)));
+    assert!(
+        !date_confirmed(Some(-79_163_511)),
+        "a boot on a 79 s-off RTC"
+    );
+    assert!(!date_confirmed(Some(i64::MIN)));
+}
+
+#[test]
+fn ptpd_keeps_the_clock_too_237() {
+    assert_eq!(foreign_keeper(&["ptpd2"]).as_deref(), Some("ptpd2"));
+    assert_eq!(foreign_keeper(&["ptpd"]).as_deref(), Some("ptpd"));
+}

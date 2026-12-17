@@ -27,11 +27,14 @@ where
         );
     }
 
-    /// The clock is good enough to vouch for: the [41] lock this node reports, PTP live, and a
-    /// confirmed DATE ([41] measures the phase against `D`, which a failed boot reading leaves
-    /// on the RTC's own date).
+    /// The clock is good enough to vouch for: the [41] lock this node reports, PTP live, and the
+    /// DATE confirmed by the last NTP reading ([41] measures the phase against `D`, which a
+    /// failed boot reading leaves on the RTC's own date; on a follower the reading is against
+    /// the master, i.e. the fleet date the RTC should carry).
     fn rtc_clock_good(&self, now: Instant) -> bool {
-        self.reported_lock() && !self.ptp_stale_at(now) && self.date_confirmed()
+        self.reported_lock()
+            && !self.ptp_stale_at(now)
+            && crate::rtc_sync::date_confirmed(self.last_ntp_offset_us)
     }
 
     /// Every loop iteration: on the schedule, ask whether another time service runs, and if

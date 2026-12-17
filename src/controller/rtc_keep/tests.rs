@@ -40,7 +40,7 @@ fn good_legacy(c: &mut Ctl, now: Instant) {
     c.date_sync.enabled = false;
     c.rate.is_locked = true;
     c.last_ptp_packet = now;
-    c.last_ntp_success = Some(now);
+    c.last_ntp_offset_us = Some(120);
 }
 
 fn s(secs: u64) -> Duration {
@@ -96,16 +96,40 @@ fn a_locked_clock_on_an_unconfirmed_date_is_never_marked_237() {
     c.enable_rtc_keeping(no_other_service());
     let t0 = Instant::now();
     good_legacy(&mut c, t0);
-    // The boot reading failed and no NTP reading came since: the wall is the RTC's own date.
-    c.last_ntp_success = None;
-    c.date_sync.restart.boot_outcome = Some("boot NTP failed: the current wall");
-    assert!(!c.date_confirmed());
+    // No NTP reading yet (the boot reading failed): the wall is the RTC's own date.
+    c.last_ntp_offset_us = None;
     c.maybe_keep_rtc(t0);
-    assert_eq!(marks.load(Ordering::SeqCst), 0);
-    // An NTP reading arrives: the date is confirmed, the clock is marked.
-    c.last_ntp_success = Some(t0);
+    assert_eq!(marks.load(Ordering::SeqCst), 0, "no reading, no mark");
+    // The boot reading found the wall 79 s off (the step follows it): still not confirmed.
+    c.last_ntp_offset_us = Some(79_163_511);
     c.maybe_keep_rtc(t0 + s(1));
+    assert_eq!(
+        marks.load(Ordering::SeqCst),
+        0,
+        "a reading 79 s off confirms nothing"
+    );
+    // The next reading finds the wall corrected: marked.
+    c.last_ntp_offset_us = Some(-850);
+    c.maybe_keep_rtc(t0 + s(2));
     assert_eq!(marks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_ntp_success_records_the_reading_that_confirms_the_date_237() {
+    let marks = Arc::new(AtomicU32::new(0));
+    let mut c = controller(marks, false);
+    assert_eq!(c.last_ntp_offset_us, None);
+    let m = crate::ntp::NtpMeasurement {
+        offset: Duration::ZERO,
+        sign: 1,
+        spread_us: 0,
+        sample_count: 5,
+        pcap_active: false,
+    };
+    c.record_ntp_success(79_163_511, &m);
+    assert_eq!(c.last_ntp_offset_us, Some(79_163_511));
+    c.record_ntp_success(-850, &m);
+    assert_eq!(c.last_ntp_offset_us, Some(-850));
 }
 
 #[test]
@@ -119,7 +143,7 @@ fn the_phase_lock_gate_decides_under_the_default_discipline_237() {
     );
     let t0 = Instant::now();
     c.last_ptp_packet = t0;
-    c.last_ntp_success = Some(t0);
+    c.last_ntp_offset_us = Some(0);
     c.rate.is_locked = true; // the rate servo's lock alone is not [41]
     c.maybe_keep_rtc(t0);
     assert_eq!(marks.load(Ordering::SeqCst), 0, "[41] not set: no mark");
@@ -129,6 +153,7 @@ fn the_phase_lock_gate_decides_under_the_default_discipline_237() {
     c.maybe_keep_rtc(t0 + s(1));
     assert_eq!(marks.load(Ordering::SeqCst), 1, "[41] set: marked");
     c.date_sync.lock_gate.reset();
+    c.last_ptp_packet = t0 + s(120); // PTP live: only the gate says no
     c.maybe_keep_rtc(t0 + s(120));
     assert_eq!(marks.load(Ordering::SeqCst), 1, "[41] cleared: no renewal");
 }

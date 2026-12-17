@@ -87,8 +87,6 @@ pub type BootNtpSpawner = Box<dyn FnMut() -> Receiver<BootNtpResult>>;
 const BOOT_SET_PLACEMENT: &str = "boot date set";
 /// dsync#164: the boot reading failed: the node runs on its current wall.
 const BOOT_FAILED_PLACEMENT: &str = "boot NTP failed: the current wall";
-/// dsync#164: no boot reading was taken (none due): the node runs on its current wall.
-const NO_BOOT_READING: &str = "no boot NTP reading";
 
 impl<C, N, S> PtpController<C, N, S>
 where
@@ -334,21 +332,7 @@ where
         if master && !self.master_wall_placed() {
             return Err("the master's wall is not on its session yet");
         }
-        Ok(rs.boot_outcome.unwrap_or(NO_BOOT_READING))
-    }
-
-    /// dsync#237: the wall's DATE is confirmed — on the fleet date line (a master on its
-    /// session), placed by the boot NTP reading, or measured against NTP since. A wall that only
-    /// carries what the RTC set at boot (the boot reading failed, none came yet) is not: marking
-    /// it synchronized would tell the kernel and `time-sync.target` a wrong date is good.
-    pub(in crate::controller) fn date_confirmed(&self) -> bool {
-        match self.wall_placement() {
-            Ok(how) => {
-                (how != BOOT_FAILED_PLACEMENT && how != NO_BOOT_READING)
-                    || self.last_ntp_success.is_some()
-            }
-            Err(_) => false,
-        }
+        Ok(rs.boot_outcome.unwrap_or("no boot NTP reading"))
     }
 
     /// dsync#134: this node's wall is on the fleet date line already — the master runs its

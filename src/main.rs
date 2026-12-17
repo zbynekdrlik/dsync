@@ -553,11 +553,11 @@ fn run_sync_loop(
     }
     controller.set_config_state(config_state);
     match &rtc_keeper {
-        Some(keeper) => {
-            if let dsync::rtc_sync::Keeper::Foreign(name) = keeper {
-                info!("[RTC] {name} runs at start: the board clock is left to it while it runs");
-            }
-            controller.enable_rtc_keeping(Box::new(dsync::rtc_sync::probe_foreign));
+        Some(_) => {
+            let other_service = dsync::rtc_sync::spawn_keeper_watch();
+            controller.enable_rtc_keeping(Box::new(move || {
+                other_service.lock().map(|s| s.clone()).unwrap_or(None)
+            }));
         }
         None => info!("[RTC] nothing to keep: no RTC on this box, or the OS writes it itself"),
     }

@@ -31,8 +31,6 @@ impl LinuxClock {
     }
 }
 
-/// dsync#119 (1.11.1) -- ns since the epoch as a `timespec` (the nanoseconds always in
-/// `0..1e9`, also before the epoch).
 /// dsync#237 — read the status word, then write the request built from it (`rtc_sync`).
 fn apply_status_request(
     build: fn(i32) -> crate::rtc_sync::TimexRequest,
@@ -53,6 +51,8 @@ fn apply_status_request(
     Ok(())
 }
 
+/// dsync#119 (1.11.1) -- ns since the epoch as a `timespec` (the nanoseconds always in
+/// `0..1e9`, also before the epoch).
 fn ns_to_timespec(ns: i64) -> (i64, i64) {
     (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000))
 }
@@ -141,7 +141,8 @@ impl Drop for LinuxClock {
         unsafe { adjtimex(&mut tx) };
         // dsync#237: a stopped dsync no longer vouches for the clock: the kernel's RTC sync ends
         // now, not ~9 h later when its maxerror runs out.
-        if self.marked {
+        // Not when another time service runs by now: the status is its, not ours.
+        if self.marked && crate::rtc_sync::probe_foreign().is_none() {
             match apply_status_request(crate::rtc_sync::unmark_request) {
                 Ok(()) => log::info!("[RTC] clock marked unsynchronized at stop"),
                 Err(e) => log::warn!("[RTC] marking the clock unsynchronized at stop failed: {e}"),

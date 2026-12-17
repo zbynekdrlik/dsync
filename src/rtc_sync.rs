@@ -36,6 +36,18 @@ pub const MARK_MAXERROR_US: i64 = 100_000;
 /// [41] phase lock holds (well under 1 ms against the fleet line).
 pub const MARK_ESTERROR_US: i64 = 1_000;
 
+/// The last NTP reading confirms the wall's date within this (µs). Far above what the fleet
+/// date may legitimately be off UTC (a day's drift, ~1.5 s, corrected nightly; the daily
+/// emergency cap is 5 s) and far below the RTC drift this guards against (a boot 1-2 min off).
+pub const DATE_CONFIRM_BOUND_US: i64 = 5_000_000;
+
+/// Whether the wall's date is confirmed: an NTP reading exists and found the wall within
+/// [`DATE_CONFIRM_BOUND_US`]. A reading that found it further off (the boot reading on a wrong
+/// RTC date) confirms nothing until a later reading finds it corrected.
+pub fn date_confirmed(last_ntp_offset_us: Option<i64>) -> bool {
+    last_ntp_offset_us.is_some_and(|o| o.unsigned_abs() <= DATE_CONFIRM_BOUND_US as u64)
+}
+
 /// The kernel's `adjtimex` mode and status bits (`include/uapi/linux/timex.h`), spelled out so
 /// the request is built and tested on every platform; a Linux test pins them against `libc`.
 pub const ADJ_FREQUENCY: u32 = 0x0002;
@@ -47,8 +59,9 @@ pub const STA_UNSYNC: i32 = 0x0040;
 /// Process names (`/proc/<pid>/comm`) of time services that own the clock's sync status and the
 /// RTC. Any running one wins: chrony sets `STA_UNSYNC` itself while it is unsynchronized and
 /// tracks the RTC with `rtcfile` (the kernel's writes would break that), timesyncd and ntpd mark
-/// the clock themselves. ntpsec's daemon is `ntpd` too. The fleet's installer disables all three.
-const FOREIGN: [&str; 3] = ["chronyd", "ntpd", "systemd-timesyn"];
+/// the clock themselves, ptpd disciplines it. ntpsec's daemon is `ntpd` too. The fleet's
+/// installer disables chrony, ntpd and timesyncd.
+const FOREIGN: [&str; 5] = ["chronyd", "ntpd", "systemd-timesyn", "ptpd", "ptpd2"];
 
 /// Who keeps the RTC on this box.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +234,9 @@ impl RtcKeep {
 pub fn detect_keeper() -> Option<Keeper> {
     #[cfg(target_os = "linux")]
     {
-        linux::rtc_epoch_s()?;
+        if !linux::has_rtc() {
+            return None;
+        }
         Some(match foreign_keeper(&linux::process_names()) {
             Some(name) => Keeper::Foreign(name),
             None => Keeper::Dsync,
@@ -243,6 +258,28 @@ pub fn probe_foreign() -> Option<String> {
     {
         None
     }
+}
+
+/// The other time service, looked for every [`REASSERT_EVERY`] on a `rtc-keeper` thread of its
+/// own (a `/proc` scan of ~1000 processes takes ms: never on the sync loop, where a coordinated
+/// date step lands within one iteration). The loop reads the last answer.
+pub fn spawn_keeper_watch() -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(probe_foreign()));
+    let writer = shared.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rtc-keeper".into())
+        .spawn(move || loop {
+            std::thread::sleep(REASSERT_EVERY);
+            let found = probe_foreign();
+            match writer.lock() {
+                Ok(mut slot) => *slot = found,
+                Err(_) => return,
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("[RTC] the rtc-keeper thread did not start ({e}): the other-service check stays at its start value");
+    }
+    shared
 }
 
 /// `/api/status.rtc`, read at the request: who keeps the RTC and its offset now (`None`: no RTC
@@ -278,7 +315,14 @@ pub mod linux {
             .collect()
     }
 
+    const RTC_DIR: &str = "/sys/class/rtc/rtc0";
     const RTC_EPOCH: &str = "/sys/class/rtc/rtc0/since_epoch";
+
+    /// The box has an RTC. Its time may be unreadable (a new board, a replaced battery: EINVAL):
+    /// exactly the RTC that needs writing, so this asks for the device, not its time.
+    pub fn has_rtc() -> bool {
+        Path::new(RTC_DIR).is_dir()
+    }
 
     /// The RTC's time in seconds since the epoch, `None` when the box has no RTC or it is
     /// unreadable.

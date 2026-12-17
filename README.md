@@ -171,7 +171,7 @@ Since 1.35.25 (#233) every node also serves dcontroller's rig-service contract, 
 | `machine` | `{name, addresses}` | `name`: the PC's rig name from `/etc/mediabox/machine.json` on a mediabox-built box, else `machine.name` in `config.json`; never the hostname, `null` when neither names it. `addresses`: the source's addresses, else every local IPv4 except loopback, link-local, 100.64.0.0/10 (tailscale) and Linux virtual interfaces (docker, bridges, VPNs). On Windows an adapter has no readable name here: set `machine.addresses` there. |
 | `state` | string | Always `"on"`. |
 | `switchable` | bool | Always `false`: dsync is the clock. |
-| `rtc` | `{keeper, offset_s}` | Since 1.35.27 (#237), Linux boxes with a board clock (RTC); absent elsewhere. `keeper`: `"dsync"` (dsync marks the clock synchronized while [41] holds on a confirmed date, and the kernel writes the RTC every 11 min) or the time service running instead (`chronyd`, `ntpd`, `systemd-timesyn`), read at the request. `offset_s`: RTC − system clock in whole seconds (±1 at a second's edge; an RTC kept in local time reads its zone offset), `null` if unreadable. A box with `\|offset_s\|` > 1 will boot that far off. |
+| `rtc` | `{keeper, offset_s}` | Since 1.35.27 (#237), Linux boxes with a board clock (RTC); absent elsewhere. `keeper`: `"dsync"` (dsync marks the clock synchronized while [41] holds and the last NTP reading found the date within 5 s, and the kernel writes the RTC every 11 min) or the time service running instead (`chronyd`, `ntpd`, `systemd-timesyn`, `ptpd`), read at the request. `offset_s`: RTC − system clock in whole seconds (±1 at a second's edge; an RTC kept in local time reads its zone offset), `null` if unreadable. A box with `\|offset_s\|` > 1 will boot that far off. |
 
 - `PUT /api/state` answers 400 `{"error": "dsync is the clock: never switched off"}`.
 - `/api/config`, `/api/schema`, `/api/sources` (and every other `/api/` path) answer 404: dsync has
@@ -189,8 +189,7 @@ writes this key; `addresses` is optional; an invalid block never fails the confi
 ## The board clock (RTC), Linux
 
 Since 1.35.27 (#237) dsync keeps the RTC in step: while the clock is phase-locked ([41]), PTP is
-live and the date is confirmed (on the fleet date line, set by the boot NTP reading, or measured
-against NTP since), it marks the system clock synchronized every 60 s (`adjtimex`: `STA_UNSYNC`
+live and the last NTP reading found the date within 5 s, it marks the system clock synchronized every 60 s (`adjtimex`: `STA_UNSYNC`
 cleared, the other status bits kept, the frequency untouched). The kernel's 11-minute RTC sync
 (`CONFIG_RTC_SYSTOHC`, on in the Ubuntu kernels) then writes the RTC, so a box boots within about
 a second of the fleet instead of the RTC's drift since its last write.
@@ -198,8 +197,8 @@ a second of the fleet instead of the RTC's drift since its last write.
 - After a dsync step the mark is renewed within a minute.
 - A dsync that stops un-marks the clock (`[RTC] clock marked unsynchronized at stop`). One that
   crashes or loses the lock stops renewing it, and the kernel un-marks it by itself after ~9 h.
-- While another time service runs (`chronyd`, `ntpd`, `systemd-timesyncd`; looked for before every
-  mark) dsync marks nothing and logs `[RTC] <name> runs: the board clock is left to it`.
+- While another time service runs (`chronyd`, `ntpd`, `systemd-timesyncd`, `ptpd`; looked for
+  every minute) dsync marks nothing and logs `[RTC] <name> runs: the board clock is left to it`.
 - An RTC kept in local time (`timedatectl` `RTC in local TZ: yes`) is written in UTC by the kernel:
   switch it with `timedatectl set-local-rtc 0`.
 - Check: `timedatectl` shows `System clock synchronized: yes`, and `/api/status.rtc.offset_s` reads

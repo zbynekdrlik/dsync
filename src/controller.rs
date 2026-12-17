@@ -811,6 +811,9 @@ where
     /// staleness window) and its wall-clock epoch second (for `/status`).
     /// `None` = never measured.
     last_ntp_success: Option<Instant>,
+    /// dsync#237: the offset of the last successful NTP reading (µs, before its correction):
+    /// the RTC is written only while it confirms the date.
+    last_ntp_offset_us: Option<i64>,
     last_ntp_success_epoch: Option<u64>,
     /// #68: process start, so "never measured" can be graded against uptime
     /// instead of alarming instantly at boot.
@@ -1059,6 +1062,7 @@ where
             ntp_failed: false,
             // #68 freshness tracking
             last_ntp_success: None,
+            last_ntp_offset_us: None,
             last_ntp_success_epoch: None,
             started_at: now,
             // #679 — throttled drift summary log counter
@@ -1131,6 +1135,8 @@ where
         let epoch = ((local_us + offset_us as i128).max(0) / 1_000_000) as u64;
         self.last_ntp_success = Some(now);
         self.last_ntp_success_epoch = Some(epoch);
+        // dsync#237: what this reading says of the wall's DATE (before any correction).
+        self.last_ntp_offset_us = Some(offset_us);
 
         if self.ntp_failed {
             info!("[NTP] Connection restored");
