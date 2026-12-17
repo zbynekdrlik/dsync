@@ -1036,3 +1036,119 @@ fn a_failed_membership_refresh_is_tried_again_after_five_seconds_235() {
     c.maybe_refresh_membership(t0 + ms(65_000));
     assert_eq!(n(), 2, "retried after 5 s");
 }
+
+/// dsync#239 — songs-snv's NICs (layout A, one Realtek NIC): LAN untagged, Dante on VLAN 70.
+fn songs_snv_nets() -> Vec<(Ipv4Addr, u8)> {
+    vec![
+        (Ipv4Addr::new(10, 77, 9, 26), 23),
+        (Ipv4Addr::new(10, 77, 7, 26), 24),
+    ]
+}
+
+fn songs_snv_prefix(ip: Ipv4Addr) -> Option<u8> {
+    songs_snv_nets()
+        .into_iter()
+        .find(|(a, _)| *a == ip)
+        .map(|(_, p)| p)
+}
+
+const SNV_GM: Ipv4Addr = Ipv4Addr::new(10, 77, 7, 104);
+const SONGS_LAN: Ipv4Addr = Ipv4Addr::new(10, 77, 9, 26);
+const SONGS_DANTE: Ipv4Addr = Ipv4Addr::new(10, 77, 7, 26);
+
+/// An unpinned controller joined on songs-snv's LAN address, hearing the SNV grandmaster now.
+fn songs_snv(net: MockPtpNetwork) -> (TestController, Arc<RwLock<SyncStatus>>) {
+    let (mut c, st) = controller(net);
+    c.ptp_liveness.prefix_lookup = Some(songs_snv_prefix);
+    c.ptp_liveness.nets_lookup = Some(songs_snv_nets);
+    c.set_ptp_interface(None, "\\Device\\NPF_{LAN}", SONGS_LAN);
+    c.current_sync_source_ip = Some(SNV_GM);
+    c.last_ptp_packet = Instant::now();
+    (c, st)
+}
+
+fn dante_outcome() -> RejoinOutcome {
+    RejoinOutcome {
+        iface: "\\Device\\NPF_{DANTE70}".to_string(),
+        ip: SONGS_DANTE,
+        changed: true,
+        pinned_name: None,
+    }
+}
+
+#[test]
+fn an_unpinned_node_re_joins_on_the_nic_of_its_grandmasters_subnet_239() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at()
+        .withf(|ip| *ip == SONGS_DANTE)
+        .times(1)
+        .returning(|_| Ok(dante_outcome()));
+    let (mut c, st) = songs_snv(net);
+    let t0 = c.last_ptp_packet;
+    c.maybe_follow_gm_subnet(t0);
+    assert_eq!(c.ptp_liveness.joined_ip, Some(SONGS_DANTE));
+    assert_eq!(
+        st.read().expect("status").ptp_interface_ip.as_deref(),
+        Some("10.77.7.26")
+    );
+    // On the grandmaster's subnet now: never again (the mock allows one call).
+    for s in 1..120 {
+        c.last_ptp_packet = t0 + Duration::from_secs(s);
+        c.maybe_follow_gm_subnet(t0 + Duration::from_secs(s));
+    }
+}
+
+#[test]
+fn a_pinned_node_never_follows_the_grandmasters_subnet_239() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().times(0);
+    let (mut c, _st) = songs_snv(net);
+    c.set_ptp_interface(
+        Some("Ethernet".to_string()),
+        "\\Device\\NPF_{LAN}",
+        SONGS_LAN,
+    );
+    c.maybe_follow_gm_subnet(c.last_ptp_packet);
+}
+
+#[test]
+fn a_stale_node_or_one_on_the_subnet_or_without_a_grandmaster_stays_239() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().times(0);
+    let (mut c, _st) = songs_snv(net);
+    let t0 = c.last_ptp_packet;
+    // PTP stale: the #112 re-join owns that.
+    c.maybe_follow_gm_subnet(t0 + Duration::from_secs(PTP_TIMEOUT_SECS + 5));
+    // No grandmaster heard.
+    c.current_sync_source_ip = None;
+    c.maybe_follow_gm_subnet(t0);
+    // A grandmaster on the joined (LAN) subnet.
+    c.current_sync_source_ip = Some(Ipv4Addr::new(10, 77, 8, 1));
+    c.maybe_follow_gm_subnet(t0);
+    // A grandmaster no local NIC is on.
+    c.current_sync_source_ip = Some(Ipv4Addr::new(192, 168, 50, 1));
+    c.maybe_follow_gm_subnet(t0);
+}
+
+#[test]
+fn a_failed_follow_is_tried_again_after_thirty_seconds_239() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let seen = calls.clone();
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().returning(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Err(anyhow::anyhow!("no Npcap device carries 10.77.7.26"))
+    });
+    let (mut c, _st) = songs_snv(net);
+    let t0 = c.last_ptp_packet;
+    for s in 0..=60 {
+        c.last_ptp_packet = t0 + Duration::from_secs(s);
+        c.maybe_follow_gm_subnet(t0 + Duration::from_secs(s));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "at 0, 30 and 60 s");
+    assert_eq!(
+        c.ptp_liveness.joined_ip,
+        Some(SONGS_LAN),
+        "a failure keeps the join"
+    );
+}

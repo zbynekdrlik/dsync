@@ -76,4 +76,14 @@ pub trait PtpNetwork {
     /// the host holds the group on the same interface, the kernel sends no report (the group never
     /// leaves): only a querier helps then.
     fn refresh_membership(&mut self) -> Result<()>;
+
+    /// dsync#239 — open the PTP receive path again on the interface that carries `ip` (an
+    /// unpinned node moving to the NIC on its grandmaster's subnet): the same close-then-open as
+    /// [`PtpNetwork::rejoin`], never a clock touch. A backend that cannot choose an address
+    /// answers `Err` and the caller stays where it is.
+    fn rejoin_at(&mut self, ip: Ipv4Addr) -> Result<RejoinOutcome> {
+        Err(anyhow::anyhow!(
+            "this PTP receive path cannot re-join on a chosen address ({ip})"
+        ))
+    }
 }

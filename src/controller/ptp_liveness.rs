@@ -71,7 +71,19 @@ pub(super) struct PtpLiveness {
     pub(super) prefix_lookup: Option<fn(Ipv4Addr) -> Option<u8>>,
     /// dsync#226: the WARN edge / minute repeat / INFO clear of an off-subnet grandmaster.
     pub(super) gm_subnet: crate::net::GmSubnetGuard,
+    /// dsync#239: the last look for a NIC on the grandmaster's subnet (unpinned, off-subnet).
+    pub(super) gm_follow_look: Option<Instant>,
+    /// dsync#239: how the local addresses are listed; `None` = the OS
+    /// (`net::local_ipv4_nets`). A test sets its own.
+    pub(super) nets_lookup: Option<NetsLookup>,
 }
+
+/// dsync#239 — how the local IPv4 addresses and their prefixes are listed.
+pub(super) type NetsLookup = fn() -> Vec<(Ipv4Addr, u8)>;
+
+/// dsync#239 — while an unpinned node's grandmaster is off the joined NIC's subnet, look for a
+/// NIC on its subnet at most this often (an OS interface listing, and a re-join when found).
+pub(super) const GM_FOLLOW_LOOK_EVERY: Duration = Duration::from_secs(30);
 
 /// dsync#206: the clock alarm's reason while the receive path has not opened since the start.
 fn not_open_reason(why: &str) -> String {
@@ -419,6 +431,14 @@ where
             .unwrap_or(crate::net::ipv4_prefix_of);
         self.ptp_liveness.joined_subnet =
             lookup(ip).map(|prefix| crate::net::JoinedSubnet { ip, prefix });
+    }
+
+    /// dsync#239 — every loop iteration: an UNPINNED node whose (allowed) grandmaster is not on
+    /// the joined NIC's subnet re-joins PTP on the local NIC that is (layout A: the Dante VLAN
+    /// adapter, not the untagged LAN the OS lists first). Never while PTP is stale (the #112
+    /// re-join owns that), never on a pinned node (the pin decides, #131).
+    pub(super) fn maybe_follow_gm_subnet(&mut self, now: Instant) {
+        let _ = now;
     }
 
     /// dsync#226 — every loop iteration: is the grandmaster on the pinned NIC's subnet?

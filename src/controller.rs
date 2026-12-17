@@ -2193,6 +2193,8 @@ where
         self.maybe_leave_link_local(Instant::now());
         // dsync#226: the grandmaster on the pinned NIC's subnet?
         self.check_gm_subnet(Instant::now());
+        // dsync#239: an unpinned node follows its grandmaster's subnet.
+        self.maybe_follow_gm_subnet(Instant::now());
 
         // #88: apply a coordinated date step the moment its instant arrives, and follow the
         // master's announce. Every iteration (1 ms / 50 µs), BEFORE the packet early-returns, so a
