@@ -112,6 +112,54 @@ impl GmSubnetGuard {
     }
 }
 
+/// dsync#239 — every local IPv4 address with its prefix (the OS listing, `if_addrs`); loopback
+/// left out. Empty when the listing fails (logged).
+pub fn local_ipv4_nets() -> Vec<(Ipv4Addr, u8)> {
+    match if_addrs::get_if_addrs() {
+        Ok(ifaces) => ifaces
+            .iter()
+            .filter_map(|iface| match &iface.addr {
+                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => {
+                    Some((v4.ip, prefix_len(v4.netmask)))
+                }
+                _ => None,
+            })
+            .collect(),
+        Err(e) => {
+            log::warn!(
+                "[NET] cannot list the interfaces for the grandmaster subnet: {}",
+                e
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// dsync#239 — the local address to join PTP on instead of `joined`: the NIC whose subnet
+/// contains the grandmaster `gm`, when `joined` is not on it. `None` when the joined NIC is on the
+/// grandmaster's subnet, or no NIC is. Of several, the longest prefix wins, then the first listed;
+/// a prefix of 0 says nothing about the grandmaster and is skipped.
+pub fn nic_for_gm(gm: Ipv4Addr, joined: Ipv4Addr, nics: &[(Ipv4Addr, u8)]) -> Option<Ipv4Addr> {
+    let on = |ip: Ipv4Addr, prefix: u8| prefix > 0 && on_subnet(ip, prefix, gm);
+    if nics
+        .iter()
+        .any(|&(ip, prefix)| ip == joined && on(ip, prefix))
+    {
+        return None;
+    }
+    let mut best: Option<(Ipv4Addr, u8)> = None;
+    for &(ip, prefix) in nics {
+        let longer = match best {
+            None => true,
+            Some((_, p)) => prefix > p,
+        };
+        if ip != joined && on(ip, prefix) && longer {
+            best = Some((ip, prefix));
+        }
+    }
+    best.map(|(ip, _)| ip)
+}
+
 /// The WARN text (one place, so the log line and its test agree).
 pub fn describe_off(iface: &str, joined: JoinedSubnet, gm: Ipv4Addr) -> String {
     format!(
@@ -215,6 +263,48 @@ mod tests {
         assert!(text.contains("10.77.7.200"));
         assert!(text.contains("enp5s0f1 (10.77.8.202/23)"));
         assert!(text.contains("system.interface"));
+    }
+
+    #[test]
+    fn the_nic_on_the_grandmasters_subnet_is_chosen_239() {
+        // songs-snv, layout A: LAN untagged 10.77.9.26/23, Dante VLAN 70 10.77.7.26/24.
+        let nics = [(ip("10.77.9.26"), 23), (ip("10.77.7.26"), 24)];
+        let gm = ip("10.77.7.104");
+        assert_eq!(
+            nic_for_gm(gm, ip("10.77.9.26"), &nics),
+            Some(ip("10.77.7.26"))
+        );
+        assert_eq!(
+            nic_for_gm(gm, ip("10.77.7.26"), &nics),
+            None,
+            "already on the grandmaster's subnet"
+        );
+    }
+
+    #[test]
+    fn no_nic_on_the_grandmasters_subnet_keeps_the_join_239() {
+        let nics = [(ip("10.77.9.26"), 23), (ip("100.101.72.101"), 32)];
+        assert_eq!(nic_for_gm(ip("10.77.7.104"), ip("10.77.9.26"), &nics), None);
+    }
+
+    #[test]
+    fn the_longest_prefix_wins_and_a_zero_prefix_says_nothing_239() {
+        let nics = [
+            (ip("10.0.0.5"), 8),
+            (ip("192.168.1.2"), 0),
+            (ip("10.77.7.26"), 24),
+            (ip("10.77.7.27"), 24),
+        ];
+        assert_eq!(
+            nic_for_gm(ip("10.77.7.104"), ip("192.168.1.2"), &nics),
+            Some(ip("10.77.7.26")),
+            "the /24 beats the /8; of two /24s the first; the /0 joined NIC is not 'on' it"
+        );
+    }
+
+    #[test]
+    fn the_local_listing_has_no_loopback_239() {
+        assert!(local_ipv4_nets().iter().all(|(ip, _)| !ip.is_loopback()));
     }
 
     #[test]

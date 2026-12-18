@@ -275,6 +275,7 @@ fn ctx(loop_state: LoopState, machine_problem: Option<String>) -> ContractContex
             addresses: vec![ip("10.77.8.30")],
         },
         machine_problems: machine_problem.into_iter().collect(),
+        rtc: None,
     }
 }
 
@@ -449,4 +450,22 @@ fn a_missing_identity_file_is_none_and_an_unreadable_one_is_a_problem_233() {
     assert!(read_identity_file(&unreadable)
         .unwrap_err()
         .contains("cannot be read"));
+}
+
+#[test]
+fn the_rtc_view_is_in_the_envelope_only_when_there_is_one_237() {
+    let status = SyncStatus::default();
+    let mut c = ctx(LoopState::Running, None);
+    let v: serde_json::Value = serde_json::from_slice(&envelope(&status, &c).unwrap()).unwrap();
+    assert!(v.get("rtc").is_none(), "no RTC to keep: no field");
+    c.rtc = Some(serde_json::json!({"keeper": "chronyd", "offset_s": -3}));
+    let v: serde_json::Value = serde_json::from_slice(&envelope(&status, &c).unwrap()).unwrap();
+    assert_eq!(
+        v["rtc"],
+        serde_json::json!({"keeper": "chronyd", "offset_s": -3})
+    );
+    assert_eq!(
+        v["health"], "warn",
+        "the RTC never changes the health (an unlocked default status)"
+    );
 }

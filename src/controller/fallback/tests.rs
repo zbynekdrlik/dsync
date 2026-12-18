@@ -439,6 +439,8 @@ fn a_follower_locks_on_the_fallback_source_and_hands_back_to_ptp_without_a_wall_
         c.get_status_shared().read().expect("status").mode,
         "NTP-only"
     );
+    // dsync#239: a PTP grandmaster named after the offline edge is forgotten at the adoption.
+    c.followed_gm_ip = Some(std::net::Ipv4Addr::new(10, 77, 7, 104));
     for k in 0..(240 * 8) {
         line_ns += SYNC_NS;
         let rx = rx_at(line_ns, &mut noise, &mut true_offset_us);
@@ -464,6 +466,10 @@ fn a_follower_locks_on_the_fallback_source_and_hands_back_to_ptp_without_a_wall_
         }
     }
     assert_eq!(c.fallback_role(), Role::Follower(source));
+    assert_eq!(
+        c.followed_gm_ip, None,
+        "no PTP grandmaster to follow the subnet of"
+    );
     assert!(
         !c.ptp_offline,
         "the online edge came with the fallback source"

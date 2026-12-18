@@ -8,8 +8,8 @@ use nix::sys::socket::{setsockopt, sockopt};
 mod gm_subnet;
 mod pinned_list;
 pub use gm_subnet::{
-    describe_off as describe_gm_off_subnet, gm_on_pinned_subnet, ipv4_prefix_of, on_subnet,
-    GmSubnetEvent, GmSubnetGuard, JoinedSubnet, GM_SUBNET_WARN_EVERY,
+    describe_off as describe_gm_off_subnet, gm_on_pinned_subnet, ipv4_prefix_of, local_ipv4_nets,
+    nic_for_gm, on_subnet, GmSubnetEvent, GmSubnetGuard, JoinedSubnet, GM_SUBNET_WARN_EVERY,
 };
 pub use pinned_list::{
     canonical_interface_spec, choose_pinned, interface_names, is_interface_list, rejoin_order,

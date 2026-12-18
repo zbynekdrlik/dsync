@@ -55,6 +55,9 @@ pub struct ContractSource {
     /// When the daemon started serving: a loop that never iterates turns `bad` after
     /// [`rig_contract::NOT_STARTED_BAD_AFTER`].
     pub started: std::time::Instant,
+    /// dsync#237: the box has an RTC to keep (Linux): `/api/status.rtc` reports who keeps it
+    /// and its offset, read at each request.
+    pub rtc: bool,
 }
 
 impl ContractSource {
@@ -86,6 +89,11 @@ impl ContractSource {
             loop_state,
             machine,
             machine_problems,
+            rtc: if self.rtc {
+                crate::rtc_sync::status_view()
+            } else {
+                None
+            },
         }
     }
 }
@@ -518,6 +526,7 @@ fn contract_status(
                 addresses: Vec::new(),
             },
             machine_problems: Vec::new(),
+            rtc: None,
         },
     };
     // The lock is held only to copy the snapshot; the envelope is built after it is released.
@@ -997,6 +1006,7 @@ mod tests {
             machine: Some(serde_json::json!({"name": "fohabl", "addresses": ["10.77.8.21"]})),
             identity_file,
             started: std::time::Instant::now(),
+            rtc: true,
         };
         spawn_accept_loop(
             listener,
@@ -1040,6 +1050,16 @@ mod tests {
         );
         assert_eq!(v["state"], "on");
         assert_eq!(v["switchable"], false);
+        // dsync#237: present exactly where this machine has an RTC to keep; the keeper is
+        // whichever time service runs here (a CI runner may run chronyd).
+        match crate::rtc_sync::detect_keeper() {
+            Some(keeper) => {
+                assert_eq!(v["rtc"]["keeper"], keeper.name());
+                let offset = &v["rtc"]["offset_s"];
+                assert!(offset.is_i64(), "a readable RTC gives a number: {offset}");
+            }
+            None => assert!(v.get("rtc").is_none(), "{}", v["rtc"]),
+        }
     }
 
     #[test]
@@ -1127,6 +1147,7 @@ mod tests {
             machine: Some(serde_json::json!({"name": 7})),
             identity_file,
             started: std::time::Instant::now(),
+            rtc: false,
         };
         spawn_accept_loop(
             listener,

@@ -93,6 +93,42 @@ On a DUAL-HOMED box (e.g. the stream box: rig `Ethernet` 10.77.9.204/24 + mbc `E
 10.77.7.204/24) the PTP receive path must attach BOTH the pcap capture AND the IGMP `224.0.1.129`
 join to the NIC that reaches the grandmaster — not whichever NIC the OS enumerates first.
 
+## An UNPINNED node follows its grandmaster's subnet (#239, v1.35.27)
+
+songs-snv (layout A, one NIC: LAN untagged 10.77.9.26/23 + Dante VLAN 70 adapter 10.77.7.26/24,
+no pin, no allowlist) joined PTP on the LAN — the OS default NIC — and heard the VLAN-tagged PTP
+only through switch flooding.
+
+- `PtpController::maybe_follow_gm_subnet` (every iteration, `controller/ptp_liveness.rs`): unpinned,
+  PTP live, the ALLOWED grandmaster (`current_sync_source_ip`) not on the joined NIC's subnet (the
+  pure check on `joined_subnet`, no OS call) → at most every 30 s list the local NICs
+  (`net::local_ipv4_nets`) and `net::nic_for_gm` picks the one on the grandmaster's subnet (longest
+  prefix; prefix 0 says nothing) → `PtpNetwork::rejoin_at(ip)` → `note_rejoined`.
+- `rejoin_at` (trait default `Err`): Linux = the interface carrying `ip` (`join_on`, the #112 tail);
+  Npcap = `device_with_ip` + `reopen`. Both refuse on a pinned path and look up BEFORE closing.
+- After the move the home address is the grandmaster's NIC, so stale re-joins stay there. A fresh
+  start still opens on the OS default and moves seconds after the first grandmaster message: a
+  switch that never floods the VLAN's multicast to the LAN side would keep a fresh start deaf
+  (none on the fleet; the pin is the cure).
+- The address is the FOLLOWED grandmaster's (`followed_gm_ip`, set by a Sync the port lock
+  took), never `current_sync_source_ip` (any time message's sender: a secondary port, a PTPv2
+  clock under an empty allowlist would pull the node away).
+- A move is pending until a time message is heard there; PTP stale first = that NIC is deaf, it
+  goes on `gm_follow_refused` for 10 min, doubling per failure up to 2 h (else: a 10 s outage every
+  30 s, #112 taking the old home back each time; a whole-process refusal would strand a NIC that
+  was only settling at boot or through a failover). The move drops what was measured on the old
+  path (`pending_syncs`, the open window, the delay floor, the latency level, the rate servo's
+  last offset, a step's phase probe), never `D` or the integrator. An engaged core then sees one
+  level shift of `e` = the two paths' latency difference: the PI retires it (the freq-step and
+  excursion detectors reject level shifts); beyond 150 µs it drops [41] once.
+- `followed_gm_ip` is cleared at the PTP offline edge and when a fallback source is followed: the
+  grandmaster PTP returns with names itself by its first followed Sync.
+- The move is recorded in `/status.rejoin` like a #112 re-join, and Npcap's `rejoin_at` lists the
+  devices and opens the capture on the loop thread (a one-off per move, hundreds of ms worst
+  case). With an over-broad `gm_allowlist` the trusted-subnet rule (#1073) and this follow can
+  pick different NICs: narrow the list (the rule already warns).
+- The in-process follower (`follower.rs`) does not follow yet; only the service does.
+
 ## Where the pieces live
 
 - `net::get_default_interface()` — first non-wireless bindable IPv4 NIC (the OS default). This is the

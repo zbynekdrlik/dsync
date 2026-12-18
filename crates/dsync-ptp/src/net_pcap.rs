@@ -615,6 +615,24 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
         let (device, ip) = select_ptp_device(&self.hint, &self.gm_allowlist, self.home_ip)?;
         self.reopen(device, ip, None)
     }
+
+    /// dsync#239 — the capture and the IGMP join on the device that carries `ip` (the NIC on
+    /// the grandmaster's subnet). Looked up BEFORE anything is dropped: no device = the old
+    /// capture stays. Never on a pinned node (#131).
+    fn rejoin_at(&mut self, ip: Ipv4Addr) -> Result<crate::network::RejoinOutcome> {
+        if self.pinned.is_some() {
+            return Err(anyhow!(
+                "a pinned PTP capture does not follow the grandmaster's subnet"
+            ));
+        }
+        let device =
+            device_with_ip(ip).ok_or_else(|| anyhow!("no Npcap device carries {ip} now"))?;
+        info!(
+            "PTP capture moves to the grandmaster's subnet: {} ({:?}) at {}",
+            device.name, device.desc, ip
+        );
+        self.reopen(device, ip, None)
+    }
 }
 
 impl NpcapPtpNetwork {

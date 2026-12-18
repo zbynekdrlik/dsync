@@ -275,6 +275,8 @@ where
             self.current_sync_source = Some(sync.node);
             // `gm_source_ip` names a PTP grandmaster; there is none now.
             self.current_sync_source_ip = None;
+            // dsync#239: no PTP grandmaster to follow the subnet of.
+            self.followed_gm_ip = None;
             self.soft_reset_for_new_sync_source();
             if self.current_gm_uuid != Some(sync.node) {
                 self.current_gm_uuid = Some(sync.node);

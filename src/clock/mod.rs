@@ -11,6 +11,13 @@ pub trait SystemClock {
 
     /// Stepping the clock (for NTP initial sync)
     fn step_clock(&mut self, offset: std::time::Duration, sign: i8) -> Result<()>;
+
+    /// dsync#237 — mark the system clock synchronized, so the kernel's 11-minute sync writes the
+    /// board clock (RTC). Called only while the clock is good (`crate::rtc_sync`). Linux clears
+    /// `STA_UNSYNC`; every other clock has nothing to do (Windows writes the RTC itself).
+    fn mark_synchronized(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

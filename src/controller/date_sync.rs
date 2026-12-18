@@ -651,6 +651,9 @@ where
     /// The spike filter's RATE history is kept: the oscillator's rate is a hardware property that
     /// survives an outage (an outage, unlike a step, puts no transient into the rate).
     pub(super) fn on_ptp_offline_edge(&mut self) {
+        // dsync#239: the grandmaster PTP returns with names itself by its first followed Sync
+        // (both disciplines).
+        self.followed_gm_ip = None;
         if !self.date_sync.enabled {
             return;
         }

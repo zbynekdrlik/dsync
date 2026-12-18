@@ -224,9 +224,30 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
                 None => self.factory.resolve_interface()?,
             },
         };
+        self.join_on(iface, ip)
+    }
+
+    fn rejoin_at(&mut self, ip: Ipv4Addr) -> Result<RejoinOutcome> {
+        // dsync#239: the interface that carries `ip` NOW, or an error before anything closes
+        // (the caller stays on its join). Never on a pinned node: the pin decides (#131).
+        if self.pinned.is_some() {
+            return Err(anyhow::anyhow!(
+                "a pinned PTP receive path does not follow the grandmaster's subnet"
+            ));
+        }
+        let iface = self
+            .factory
+            .interface_carrying(ip)
+            .ok_or_else(|| anyhow::anyhow!("no interface carries {ip} now"))?;
+        self.join_on(iface, ip)
+    }
+}
+
+impl<F: PtpSocketFactory> UdpPtpNetwork<F> {
+    /// Close the joined pair, then open one on `iface` / `ip` (the #112 re-join's tail).
+    fn join_on(&mut self, iface: String, ip: Ipv4Addr) -> Result<RejoinOutcome> {
         // Close both old sockets FIRST: their membership may belong to a netdev that is gone,
-        // and two pairs are never open at once. (The old pair was deaf anyway: a re-join only
-        // runs while PTP is stale.)
+        // and two pairs are never open at once.
         self.joined = None;
         // When the new pair cannot open, there are no sockets until the next attempt.
         let joined = open_pair(&mut self.factory, iface.clone(), ip)?;
@@ -375,6 +396,67 @@ mod tests {
             None,
             "nothing else queued"
         );
+    }
+
+    #[test]
+    fn a_rejoin_at_opens_both_sockets_on_the_interface_carrying_the_address_239() {
+        let dante = Ipv4Addr::new(10, 77, 7, 26);
+        let mut sockets = ScriptedSockets::default();
+        sockets.carrying.insert(dante, "enp2s0.70".to_string());
+        let mut net = joined(sockets);
+        let out = net.rejoin_at(dante).expect("rejoin_at");
+        assert_eq!(
+            out,
+            RejoinOutcome {
+                iface: "enp2s0.70".to_string(),
+                ip: dante,
+                changed: true,
+                pinned_name: None,
+            }
+        );
+        assert_eq!(net.interface(), Some(("enp2s0.70", dante)));
+        let ports: Vec<(u16, Ipv4Addr)> = net.factory.opened.iter().map(|o| (o.0, o.1)).collect();
+        assert_eq!(
+            ports,
+            vec![(319, ETH0), (320, ETH0), (319, dante), (320, dante)]
+        );
+    }
+
+    #[test]
+    fn a_rejoin_at_an_address_no_interface_carries_keeps_the_join_239() {
+        let mut net = joined(ScriptedSockets::default());
+        let err = net
+            .rejoin_at(Ipv4Addr::new(10, 77, 7, 26))
+            .expect_err("no interface carries it");
+        assert!(format!("{err:#}").contains("no interface carries 10.77.7.26"));
+        assert_eq!(net.interface(), Some(("eth0", ETH0)), "the old pair stays");
+        assert_eq!(net.factory.opened.len(), 2, "nothing opened");
+    }
+
+    #[test]
+    fn a_rejoin_at_whose_open_fails_leaves_no_sockets_239() {
+        let dante = Ipv4Addr::new(10, 77, 7, 26);
+        let mut sockets = ScriptedSockets::default();
+        sockets.carrying.insert(dante, "enp2s0.70".to_string());
+        let mut net = joined(sockets);
+        net.factory.fail_port = Some(320);
+        assert!(net.rejoin_at(dante).is_err());
+        assert_eq!(
+            net.interface(),
+            None,
+            "closed first, the new pair did not open"
+        );
+        assert_eq!(net.recv_packet().expect("recv"), None);
+    }
+
+    #[test]
+    fn a_pinned_path_never_rejoins_at_another_address_239() {
+        let dante = Ipv4Addr::new(10, 77, 7, 26);
+        let mut sockets = ScriptedSockets::default();
+        sockets.carrying.insert(dante, "enp2s0.70".to_string());
+        let mut net = joined(sockets).pinned_to(Some("eth0".to_string()));
+        assert!(net.rejoin_at(dante).is_err());
+        assert_eq!(net.interface(), Some(("eth0", ETH0)));
     }
 
     #[test]

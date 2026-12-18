@@ -38,6 +38,10 @@ pub use date_sync::{BootNtpError, BootNtpResult, BootNtpSpawner};
 /// `ptp_liveness` field.
 mod ptp_liveness;
 
+/// dsync#237 — keep the board clock (RTC) in step: mark the clock synchronized while it is good,
+/// so the kernel's 11-minute sync writes the RTC. Its state is the one `rtc` field.
+mod rtc_keep;
+
 /// dsync#129 — the PTP sender's and the grandmaster's identity as a Sync carries them: logged
 /// and published on `/status`, report-only. A child module like `date_sync`; its state is the one
 /// `current_ptp_sender` field.
@@ -662,6 +666,11 @@ where
     port_lock: dsync_ptp::sync_port::PortLock,
     /// IP address of the device sending PTP Sync messages (for display in tray app)
     current_sync_source_ip: Option<std::net::Ipv4Addr>,
+    /// dsync#239: the source address of the packet being handled (set before the dispatch).
+    rx_source_ip: Option<std::net::Ipv4Addr>,
+    /// dsync#239: the address of the grandmaster port this node FOLLOWS (a Sync the port lock
+    /// took), never just any time message's sender: the subnet an unpinned node moves to.
+    followed_gm_ip: Option<std::net::Ipv4Addr>,
     /// dsync#129 — the last Sync's header identity (version, subdomain, source UUID):
     /// logged on a change and published on `/status`, report-only.
     current_ptp_sender: Option<PtpSender>,
@@ -807,6 +816,9 @@ where
     /// staleness window) and its wall-clock epoch second (for `/status`).
     /// `None` = never measured.
     last_ntp_success: Option<Instant>,
+    /// dsync#237: the offset of the last successful NTP reading (µs, before its correction):
+    /// the RTC is written only while it confirms the date.
+    last_ntp_offset_us: Option<i64>,
     last_ntp_success_epoch: Option<u64>,
     /// #68: process start, so "never measured" can be graded against uptime
     /// instead of alarming instantly at boot.
@@ -855,6 +867,12 @@ where
     /// dsync#112 — the PTP re-join schedule, the receive rate and `/status.rejoin`, owned by
     /// `controller/ptp_liveness.rs`.
     ptp_liveness: ptp_liveness::PtpLiveness,
+    /// dsync#237 — the RTC keeping schedule (`controller/rtc_keep.rs`); off until `main` enables
+    /// it on a Linux box no other time service keeps.
+    rtc: crate::rtc_sync::RtcKeep,
+    /// dsync#237 — asks whether another time service runs, before each mark (`None`: never
+    /// enabled).
+    rtc_probe: Option<rtc_keep::RtcProbe>,
     /// dsync#116: where the running config came from (`None` until `main` says; the unit
     /// tests' controllers never do). Anything but `"file"` keeps the clock alarm active.
     config_state: Option<ConfigState>,
@@ -998,6 +1016,8 @@ where
             current_sync_source: None,
             port_lock: dsync_ptp::sync_port::PortLock::default(),
             current_sync_source_ip: None,
+            rx_source_ip: None,
+            followed_gm_ip: None,
             current_ptp_sender: None,
             gm_allowlist,
             gm_resolver,
@@ -1049,6 +1069,7 @@ where
             ntp_failed: false,
             // #68 freshness tracking
             last_ntp_success: None,
+            last_ntp_offset_us: None,
             last_ntp_success_epoch: None,
             started_at: now,
             // #679 — throttled drift summary log counter
@@ -1068,6 +1089,8 @@ where
             phase_slew_preserve_streak: 0,
             date_sync,
             ptp_liveness: ptp_liveness::PtpLiveness::default(),
+            rtc: crate::rtc_sync::RtcKeep::default(),
+            rtc_probe: None,
             config_state: None,
             ntp_burst: ntp_check::NtpBurstState::default(),
             freq_seed: freq_seed::FreqSeed::default(),
@@ -1119,6 +1142,8 @@ where
         let epoch = ((local_us + offset_us as i128).max(0) / 1_000_000) as u64;
         self.last_ntp_success = Some(now);
         self.last_ntp_success_epoch = Some(epoch);
+        // dsync#237: what this reading says of the wall's DATE (before any correction).
+        self.last_ntp_offset_us = Some(offset_us);
 
         if self.ntp_failed {
             info!("[NTP] Connection restored");
@@ -2170,9 +2195,13 @@ where
         self.maybe_rejoin_ptp(Instant::now());
         // dsync#235: and re-send the membership on its period while PTP flows.
         self.maybe_refresh_membership(Instant::now());
+        // dsync#237: and keep the board clock in step while the clock is good.
+        self.maybe_keep_rtc(Instant::now());
         self.maybe_leave_link_local(Instant::now());
         // dsync#226: the grandmaster on the pinned NIC's subnet?
         self.check_gm_subnet(Instant::now());
+        // dsync#239: an unpinned node follows its grandmaster's subnet.
+        self.maybe_follow_gm_subnet(Instant::now());
 
         // #88: apply a coordinated date step the moment its instant arrives, and follow the
         // master's announce. Every iteration (1 ms / 50 µs), BEFORE the packet early-returns, so a
@@ -2290,6 +2319,7 @@ where
             Err(_) => return Ok(()),
         };
 
+        self.rx_source_ip = source_ip;
         match header.message_type {
             PtpV1Control::Sync => self.handle_sync_message(&header, &buf[..size], t2),
             PtpV1Control::FollowUp => self.handle_followup_message(&header, &buf[..size], t2),
@@ -2335,6 +2365,10 @@ where
                 self.date_sync.latency.reset();
             }
             PortVerdict::First | PortVerdict::Followed | PortVerdict::OtherClock { .. } => {}
+        }
+        // dsync#239: a Sync this node follows names the grandmaster's address.
+        if self.rx_source_ip.is_some() {
+            self.followed_gm_ip = self.rx_source_ip;
         }
         // Check if Sync source changed (different device sending PTP)
         let source_uuid = header.source_uuid;
@@ -3684,6 +3718,57 @@ mod tests {
             "the site's grandmaster must be adopted"
         );
         assert_eq!(controller.gm_dropped_since_accepted, 0);
+    }
+
+    /// dsync#239: the followed grandmaster's address comes from a Sync the port lock took, and
+    /// only from it: a Follow_Up (or any other time message) from elsewhere never moves it.
+    #[test]
+    fn a_followed_sync_names_the_grandmaster_address_239() {
+        let gm_ip: std::net::Ipv4Addr = "10.77.7.104".parse().unwrap();
+        let other: std::net::Ipv4Addr = "10.77.9.50".parse().unwrap();
+        let sync_pkt = make_sync_pkt([0x00, 0x1d, 0xc1, 0x08, 0x02, 0x14], 0);
+        let mut fup = vec![0u8; FOLLOW_UP_LEN];
+        fup[1] = 1;
+        fup[32] = 0x02; // control = Follow_Up
+        fup[22..28].copy_from_slice(&[0x00, 0x1d, 0xc1, 0x08, 0x02, 0x99]);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_000_000_000);
+        let mut mock_net = MockPtpNetwork::new();
+        let mut seq = mockall::Sequence::new();
+        mock_net
+            .expect_recv_packet()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(move || Ok(Some((sync_pkt.clone(), SYNC_LEN, t2, Some(gm_ip)))));
+        mock_net
+            .expect_recv_packet()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(move || Ok(Some((fup.clone(), FOLLOW_UP_LEN, t2, Some(other)))));
+        mock_net.expect_recv_packet().returning(|| Ok(None));
+        let mut config = SystemConfig::default();
+        config.filters.calibration_samples = 0;
+        config.filters.warmup_secs = 0.0;
+        let mut controller = PtpController::new(
+            MockSystemClock::new(),
+            mock_net,
+            MockNtpSource::new(),
+            Arc::new(RwLock::new(SyncStatus::default())),
+            config,
+        );
+        assert_eq!(controller.followed_gm_ip, None);
+        controller.process_loop_iteration().unwrap();
+        assert_eq!(controller.followed_gm_ip, Some(gm_ip));
+        controller.process_loop_iteration().unwrap();
+        assert_eq!(
+            controller.current_sync_source_ip,
+            Some(other),
+            "any time message"
+        );
+        assert_eq!(
+            controller.followed_gm_ip,
+            Some(gm_ip),
+            "only a followed Sync"
+        );
     }
 
     /// dsync#217: a dead name beside a working literal entry is a warning, never a lost clock
