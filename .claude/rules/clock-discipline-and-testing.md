@@ -1406,7 +1406,7 @@ start. What was learned:
   engagement split leaves ≈ 50 µs × dt/τ ≈ 1.25 µs between them when [41] sets, whatever the
   start error (`library_acceptance`, 1 run in ~10). `phase_window::engage_on(core, rate_locked,
   seed_accepted, offline)` asks `PhaseLockCore::first_engagement_readiness`: `Fit` (the boot ring
-  full by `clock_s`, σ ≤ 1 ppm) engages, `Refused` falls back to the rate lock, `Seeded` (an
+  full by `clock_s`, σ ≤ 1 ppm) engages, `Refused` (over 60 s, #235) falls back to the rate lock, `Seeded` (an
   accepted seed) engages at `BOOT_SEEDED_ENGAGE_S` of ring, `NotYet` waits; before the anchor and
   for every re-engagement the rate lock decides. At the engagement the rate servo ADOPTS the lock
   (`RateServo::adopt_lock`), or the next window hands the word straight back. Two more
@@ -1444,7 +1444,16 @@ start. What was learned:
     from the wall, so the ring reset every window). Readiness is judged on the windows BEFORE the
     engaging one.
   - **A USB NIC's fit sits nearer the gate** (σ median 0.4, 5 of 36 model seeds refused at
-    1.0-2.2 ppm): a refused fit engages on the rate lock, by then normally locked too.
+    1.0-2.2 ppm).
+  - **A refused 20 s fit keeps measuring (#235, v1.35.28).** It used to hand the engagement to the
+    rate lock at once, on the rate servo's word: the inaccurate source the fit exists to replace
+    (besiedka: σ held at 1.3-1.5 ppm by a ring trimmed to 20 s, engaged 36 s after the start, e
+    +193 µs). Now the ring grows to `BOOT_FIT_MAX_SPAN_S` = 60 s while refused (σ ∝ T^-1.5) and
+    engages when it passes; `Refused` is only a fit refused at 60 s. The last 20 s are judged
+    FIRST: a longer ring averages a moving oscillator over an older span. Model, 40 seeds, 160 µs
+    receive noise: worst engage-word error 9.4 → 3.6 ppm, median [41] 73 → 49 s, unlocks 4 → 0.
+  - **Test noise alternating by more than `LATE_WINDOW_JUMP_US` reads CLEAN**: the late-window
+    hold flattens it. To make a core refuse a fit, use a slow wander.
 - **A sim that feeds the rate servo a constant offset never sees this.** The 1372 controller test
   calls `apply_self_tuning_servo(0.0)`, so the rate servo never saw the phase lock's slew; feed
   BOTH the rate servo's median (µs) and the phase lock's raw `t2 − t1` (ns) from one world.

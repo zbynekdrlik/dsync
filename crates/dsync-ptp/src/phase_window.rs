@@ -228,8 +228,28 @@ mod tests {
         let fit = acquiring(ring_windows(full_s), 1.0);
         assert_eq!(fit.first_engagement_readiness(false), FirstEngagement::Fit);
         assert!(engage_on(&fit, false, false, false));
-        // A full ring the fit refuses (sigma > 1 ppm): the rate lock decides.
-        let noisy = acquiring(ring_windows(full_s), 70.0);
+        // dsync#235: a 20 s fit refused (sigma > 1 ppm) goes on measuring, rate-locked or not.
+        let refused = acquiring(ring_windows(full_s), 70.0);
+        assert_eq!(
+            refused.first_engagement_readiness(false),
+            FirstEngagement::NotYet
+        );
+        assert!(!engage_on(&refused, true, false, false));
+        // The same noise passes over a longer ring: engaged on the fit, no rate lock needed.
+        let longer = acquiring(ring_windows(2.0 * full_s), 70.0);
+        assert_eq!(
+            longer.first_engagement_readiness(false),
+            FirstEngagement::Fit
+        );
+        assert!(engage_on(&longer, false, false, false));
+        // Refused over the longest span too (a slow 1 ms wander no line fits): the rate lock
+        // decides.
+        let max_s = crate::ptp_phase_lock::BOOT_FIT_MAX_SPAN_S;
+        let mut noisy = PhaseLockCore::new();
+        for n in 0..ring_windows(max_s) {
+            let e_us = 1_000.0 * (n as f64 * 0.5 / 40.0 * std::f64::consts::TAU).sin();
+            noisy.on_window(5_000_000 + (e_us * 1_000.0) as i64, false, 0.0, 0.5);
+        }
         assert_eq!(
             noisy.first_engagement_readiness(false),
             FirstEngagement::Refused

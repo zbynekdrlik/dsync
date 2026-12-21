@@ -12,8 +12,9 @@
 //! `p = e − ∫ word dt` (the camera-box issue 1372 detector's quantity) has the oscillator's rate
 //! against the grandmaster as its slope, whatever the servo commanded. The engagement starts the
 //! integrator on `−slope(p)` over the last [`BOOT_FIT_WINDOW_S`] when that fit is better than
-//! [`BOOT_FIT_MAX_SIGMA_PPM`]; otherwise (a seeded boot locks seconds after the anchor, too short
-//! a ring) on the rate servo's word, as before.
+//! [`BOOT_FIT_MAX_SIGMA_PPM`]; a refused fit keeps measuring up to [`BOOT_FIT_MAX_SPAN_S`]
+//! (dsync#235). Otherwise (a seeded boot locks seconds after the anchor, too short a ring; a fit
+//! refused over the whole span) on the rate servo's word, as before.
 //!
 //! The word in force between two window medians is half the previous word and half the last one
 //! (a median sits mid-window, the #142 judge's rule): during the acquisition the word moves a lot
@@ -25,6 +26,12 @@ use std::collections::VecDeque;
 
 /// Seconds of acquisition windows the frequency is fitted on.
 pub const BOOT_FIT_WINDOW_S: f64 = 20.0;
+
+/// dsync#235: a fit still refused at [`BOOT_FIT_WINDOW_S`] keeps its windows and goes on measuring
+/// up to this span (s). The slope's sigma falls as T^-1.5, so receive noise that holds a 20 s fit
+/// just above the gate passes it a few seconds later; a ring trimmed to 20 s never improved, and
+/// the engagement started on the rate servo's word instead, ppm off (besiedka, 22.12.2026).
+pub const BOOT_FIT_MAX_SPAN_S: f64 = 60.0;
 
 /// The fit seeds the integrator only when its slope's standard error is at most this (ppm).
 pub const BOOT_FIT_MAX_SIGMA_PPM: f64 = 1.0;
@@ -66,11 +73,17 @@ pub struct BootFreqFit {
     words: Option<(f64, f64)>,
     /// The fit window (s): [`BOOT_FIT_WINDOW_S`], or [`BOOT_REFINE_WINDOW_S`] for the refinement.
     window_s: f64,
+    /// The span (s) the ring is trimmed to, at least `window_s`: longer for the acquisition,
+    /// whose refused fit goes on measuring (dsync#235).
+    keep_s: f64,
 }
 
 impl Default for BootFreqFit {
     fn default() -> Self {
-        Self::with_window(BOOT_FIT_WINDOW_S)
+        BootFreqFit {
+            keep_s: BOOT_FIT_MAX_SPAN_S,
+            ..Self::with_window(BOOT_FIT_WINDOW_S)
+        }
     }
 }
 
@@ -87,12 +100,16 @@ impl BootFreqFit {
             applied_us: 0.0,
             words: None,
             window_s,
+            keep_s: window_s,
         }
     }
 
     /// Start again (a new time base, an unconfirmed anchor), over the same window.
     pub fn reset(&mut self) {
-        *self = Self::with_window(self.window_s);
+        *self = BootFreqFit {
+            keep_s: self.keep_s,
+            ..Self::with_window(self.window_s)
+        };
     }
 
     pub fn points(&self) -> usize {
@@ -121,6 +138,11 @@ impl BootFreqFit {
         !self.ring.is_empty() && self.clock_s >= self.window_s - 1e-6
     }
 
+    /// The fit has run for the longest span the ring keeps: more windows only replace old ones.
+    pub fn exhausted(&self) -> bool {
+        !self.ring.is_empty() && self.clock_s >= self.keep_s - 1e-6
+    }
+
     /// One anchored acquisition window: its phase error, the seconds since the previous window
     /// (grandmaster time) and the word the rate servo applies from now on.
     pub fn observe(&mut self, e_us: f64, dt_s: f64, word_ppm: f64) {
@@ -137,7 +159,7 @@ impl BootFreqFit {
                 while self
                     .ring
                     .front()
-                    .is_some_and(|&(t, _)| now - t > self.window_s + 1e-9)
+                    .is_some_and(|&(t, _)| now - t > self.keep_s + 1e-9)
                 {
                     self.ring.pop_front();
                 }
@@ -162,9 +184,18 @@ impl BootFreqFit {
         fit_line(self.ring.iter())
     }
 
-    /// The frequency to start the integrator on, when the fit is good enough.
+    /// The frequency to start the integrator on, when the fit is good enough: the last
+    /// `window_s` of the ring, or, when that is refused, everything the ring keeps (dsync#235).
+    /// The short fit first, so a fit that passes on its own window reads the same as ever: the
+    /// longer one averages a moving oscillator over an older span.
     pub fn estimate(&self) -> Option<BootFit> {
-        let line: LineFit = self.line()?;
+        let from = self.clock_s - self.window_s - 1e-9;
+        Self::accepted(fit_line(self.ring.iter().filter(move |&&(t, _)| t >= from)))
+            .or_else(|| Self::accepted(self.line()))
+    }
+
+    fn accepted(line: Option<LineFit>) -> Option<BootFit> {
+        let line = line?;
         (line.sigma_ppm <= BOOT_FIT_MAX_SIGMA_PPM && line.slope_ppm.is_finite()).then_some(
             BootFit {
                 freq_ppm: -line.slope_ppm,
@@ -217,6 +248,47 @@ mod tests {
         // ±300 µs alternating noise: the slope's error is beyond the bound.
         let f = acquisition(-35.0, 120, |n| if n % 2 == 0 { 300.0 } else { -300.0 });
         assert_eq!(f.estimate(), None);
+    }
+
+    /// dsync#235: noise that refuses the 20 s fit passes the same gate over a longer ring; the
+    /// refinement's ring stays trimmed to its own window.
+    #[test]
+    fn a_refused_fit_keeps_its_windows_and_passes_later_235() {
+        let noise = |n: usize| if n % 2 == 0 { 45.0 } else { -45.0 };
+        let mut f = BootFreqFit::new();
+        let (mut full_at, mut passed_at) = (None, None);
+        for n in 0..200 {
+            f.observe(noise(n), 1.0, 0.0);
+            if f.full() && full_at.is_none() {
+                full_at = Some(f.clock_s());
+                assert_eq!(f.estimate(), None, "refused at 20 s");
+                assert!(!f.exhausted());
+            }
+            if f.full() && f.estimate().is_some() && passed_at.is_none() {
+                passed_at = Some(f.clock_s());
+            }
+        }
+        assert_eq!(full_at, Some(20.0));
+        let passed_at = passed_at.expect("the longer fit passes");
+        assert!(
+            passed_at > 20.0 && passed_at < BOOT_FIT_MAX_SPAN_S,
+            "passed at {passed_at}s"
+        );
+        assert!(f.exhausted());
+        assert!((f.span_s() - BOOT_FIT_MAX_SPAN_S).abs() < 1e-6);
+        f.reset();
+        for n in 0..200 {
+            f.observe(noise(n), 1.0, 0.0);
+        }
+        assert!(
+            (f.span_s() - BOOT_FIT_MAX_SPAN_S).abs() < 1e-6,
+            "kept over a reset"
+        );
+        let mut short = BootFreqFit::with_window(30.0);
+        for n in 0..200 {
+            short.observe(noise(n), 1.0, 0.0);
+        }
+        assert!((short.span_s() - 30.0).abs() < 1e-6);
     }
 
     /// dsync#136, the mbc-snv probe: the Dante grandmaster's windows came every ~1.016 s of

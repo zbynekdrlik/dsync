@@ -34,11 +34,12 @@ pub const FIRST_ENGAGEMENT_OVERDUE_S: f64 = 60.0;
 /// Whether the FIRST engagement may start now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirstEngagement {
-    /// The acquisition ring ran the whole fit window and its fit holds (σ ≤
+    /// The acquisition ring ran at least the fit window and its fit holds (σ ≤
     /// `BOOT_FIT_MAX_SIGMA_PPM`): engage on it.
     Fit,
-    /// The ring ran the whole fit window and the fit is refused (a noisy box): the rate servo's
-    /// lock decides, as before #170.
+    /// The ring ran the longest span it keeps (`BOOT_FIT_MAX_SPAN_S`) and the fit is still
+    /// refused (a very noisy box): the rate servo's lock decides, as before #170. Until then a
+    /// refused fit goes on measuring (`NotYet`, dsync#235).
     Refused,
     /// An accepted seed and [`BOOT_SEEDED_ENGAGE_S`] of ring: engage.
     Seeded,
@@ -59,12 +60,10 @@ pub(super) fn readiness(
 ) -> FirstEngagement {
     if rebase_pending {
         FirstEngagement::NotYet
-    } else if ring.full() {
-        if ring.estimate().is_some() {
-            FirstEngagement::Fit
-        } else {
-            FirstEngagement::Refused
-        }
+    } else if ring.full() && ring.estimate().is_some() {
+        FirstEngagement::Fit
+    } else if ring.exhausted() {
+        FirstEngagement::Refused
     } else if seed_accepted && ring.points() > 0 && ring.clock_s() >= BOOT_SEEDED_ENGAGE_S - 1e-6 {
         FirstEngagement::Seeded
     } else if acquire_s >= FIRST_ENGAGEMENT_OVERDUE_S - 1e-6 {
@@ -111,8 +110,14 @@ mod tests {
         );
         let full = ring(41, 1.0);
         assert_eq!(readiness(&full, false, 20.0, false), FirstEngagement::Fit);
+        // dsync#235: a refused 20 s fit goes on measuring; refused over the whole span (60 s),
+        // the rate lock decides.
         assert_eq!(
-            readiness(&ring(41, 70.0), false, 20.0, false),
+            readiness(&ring(41, 300.0), false, 20.0, false),
+            FirstEngagement::NotYet
+        );
+        assert_eq!(
+            readiness(&ring(121, 600.0), false, 59.0, false),
             FirstEngagement::Refused
         );
         // A pending re-anchor restarts the ring: never engage before it.

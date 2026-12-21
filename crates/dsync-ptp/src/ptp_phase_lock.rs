@@ -80,8 +80,8 @@ mod pi_window;
 mod pulled_word;
 
 pub use boot_fit::{
-    BootFit, BootFreqFit, BOOT_FIT_MAX_SIGMA_PPM, BOOT_FIT_WINDOW_S, BOOT_REFINE_MIN_PPM,
-    BOOT_REFINE_WINDOW_S, BOOT_RESEED_MIN_PPM,
+    BootFit, BootFreqFit, BOOT_FIT_MAX_SIGMA_PPM, BOOT_FIT_MAX_SPAN_S, BOOT_FIT_WINDOW_S,
+    BOOT_REFINE_MIN_PPM, BOOT_REFINE_WINDOW_S, BOOT_RESEED_MIN_PPM,
 };
 
 pub use excursion::{
