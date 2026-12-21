@@ -406,7 +406,7 @@ fn a_seeded_follower_whose_windows_do_not_divide_the_fit_window_re_seeds_and_hol
 }
 
 /// dsync#170, a risk the design named: a USB NIC's acquisition fit is noisier (σ ~0.1-2 ppm
-/// against the 1 ppm gate), and a refused fit falls back to the rate lock. The model's USB world
+/// against the 1 ppm gate), and a fit refused for 60 s falls back to the rate lock. The model's USB world
 /// engages on the fit.
 #[test]
 fn a_cold_follower_on_a_usb_nic_engages_on_the_acquisition_fit_170() {

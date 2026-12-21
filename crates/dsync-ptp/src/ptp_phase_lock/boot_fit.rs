@@ -146,7 +146,13 @@ impl BootFreqFit {
     /// One anchored acquisition window: its phase error, the seconds since the previous window
     /// (grandmaster time) and the word the rate servo applies from now on.
     pub fn observe(&mut self, e_us: f64, dt_s: f64, word_ppm: f64) {
-        if !e_us.is_finite() || !word_ppm.is_finite() {
+        self.observe_or_skip(Some(e_us), dt_s, word_ppm);
+    }
+
+    /// [`Self::observe`], or, with no `e` (a late window, dsync#235), only its time and word: the
+    /// ring gets no point, the next one still sits on the exact ∫ word dt.
+    pub fn observe_or_skip(&mut self, e_us: Option<f64>, dt_s: f64, word_ppm: f64) {
+        if e_us.is_some_and(|e| !e.is_finite()) || !word_ppm.is_finite() {
             self.reset();
             return;
         }
@@ -155,7 +161,9 @@ impl BootFreqFit {
                 self.clock_s += dt_s;
                 self.applied_us += (older + last) / 2.0 * dt_s;
                 let now = self.clock_s;
-                self.ring.push_back((now, e_us - self.applied_us));
+                if let Some(e_us) = e_us {
+                    self.ring.push_back((now, e_us - self.applied_us));
+                }
                 while self
                     .ring
                     .front()
@@ -168,11 +176,11 @@ impl BootFreqFit {
             Some(_) => {
                 // A gap the ring cannot represent: start again from this window.
                 self.reset();
-                self.ring.push_back((0.0, e_us));
+                self.ring.extend(e_us.map(|e| (0.0, e)));
                 self.words = Some((word_ppm, word_ppm));
             }
             None => {
-                self.ring.push_back((0.0, e_us));
+                self.ring.extend(e_us.map(|e| (0.0, e)));
                 // The first window's span ran on the same word before and after it.
                 self.words = Some((word_ppm, word_ppm));
             }

@@ -5,7 +5,8 @@
 //! edge the residue moved it by a window between the two, and one window of engagement split
 //! leaves ≈ 50 µs × dt/τ ≈ 1.25 µs between them when [41] sets. The acquisition ring's age is a
 //! sum of grandmaster `dt`s and its fit's σ reads 0.03-0.06 ppm against a 1 ppm gate, so both
-//! followers decide the same window. The policy lives in `phase_window::engage_on`; the core only
+//! followers decide the same window. A noisy box, whose fit crosses the gate while it goes on
+//! measuring (dsync#235), can still split by a window now and then. The policy lives in `phase_window::engage_on`; the core only
 //! answers this query ([`super::PhaseLockCore::first_engagement_readiness`]).
 
 use super::boot_fit::BootFreqFit;
@@ -117,7 +118,7 @@ mod tests {
             FirstEngagement::NotYet
         );
         assert_eq!(
-            readiness(&ring(121, 600.0), false, 59.0, false),
+            readiness(&ring(121, 600.0), false, 60.5, false),
             FirstEngagement::Refused
         );
         // A pending re-anchor restarts the ring: never engage before it.

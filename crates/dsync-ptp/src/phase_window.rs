@@ -26,9 +26,9 @@ pub fn window_dt(last_t1_ns: &mut Option<i64>, t1_ns: i64, fallback_s: f64) -> f
 /// dsync#170: the FIRST engagement is a grandmaster-time decision on the acquisition fit
 /// ([`PhaseLockCore::first_engagement_readiness`]), not the rate servo's lock: two followers on
 /// one PC read the rate a few ns of stamp residue apart, its lock count split them by a window,
-/// and one window of engagement split leaves ~1.25 µs between them at the gate's lock. A fit the
-/// ring refuses (a noisy box), or a ring that keeps restarting for
-/// `FIRST_ENGAGEMENT_OVERDUE_S`, falls back to the rate lock. Before the anchor (a locked window
+/// and one window of engagement split leaves ~1.25 µs between them at the gate's lock. A fit
+/// refused at 20 s goes on measuring (dsync#235); still refused, or a ring that keeps restarting,
+/// after `FIRST_ENGAGEMENT_OVERDUE_S` of acquisition falls back to the rate lock. Before the anchor (a locked window
 /// anchors at once, #134) and for every re-engagement after it (an outage, a lock loss) the rate
 /// lock decides, as before.
 pub fn engage_on(

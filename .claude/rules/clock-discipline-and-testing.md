@@ -1369,7 +1369,7 @@ start. What was learned:
   pull (the critically damped PI's peak, ~100 s later). The sim stalled at −117 µs for minutes with
   the decoupling alone. Fix (`ptp_phase_lock/boot_fit.rs`): the acquisition's OPEN-LOOP phase
   `p = e − ∫ word dt` (the 1372 detector's quantity, here with the rate servo's word, half/half per
-  window because a median sits mid-window) is fitted over up to 20 s; the first engagement starts
+  window because a median sits mid-window) is fitted over 20 s (up to 60 s, #235); the first engagement starts
   on `−slope` when σ ≤ 1 ppm. A short ring (a seeded boot engages seconds after the anchor) keeps
   fitting through the engagement and re-seeds ONCE at 20 s when off by ≥ 0.5 ppm and 3 σ, the
   phase left retired along the pull. Without that re-seed a 4 ppm-off hand-over took `e` past
@@ -1452,6 +1452,11 @@ start. What was learned:
     engages when it passes; `Refused` is only a fit refused at 60 s. The last 20 s are judged
     FIRST: a longer ring averages a moving oscillator over an older span. Model, 40 seeds, 160 µs
     receive noise: worst engage-word error 9.4 → 3.6 ppm, median [41] 73 → 49 s, unlocks 4 → 0.
+    The 60 s count from the anchor (`Overdue`), across ring restarts.
+  - **A late window is no point of the acquisition fit (#235).** Held at the previous `e` it
+    repeated that window's noise: σ assumes independent points, so heavy noise passed the gate
+    several ppm off (error/σ rms 2.3 at 400 µs, 1.4 at 250 µs; 1.5 and 1.1 without the held
+    points). Check a σ gate by the rms of error/σ over many seeds, not by its pass rate.
   - **Test noise alternating by more than `LATE_WINDOW_JUMP_US` reads CLEAN**: the late-window
     hold flattens it. To make a core refuse a fit, use a slow wander.
 - **A sim that feeds the rate servo a constant offset never sees this.** The 1372 controller test
