@@ -1600,3 +1600,46 @@ fn an_outage_before_the_first_lock_is_not_bridged_235() {
     let m = core.model();
     assert!(!m.locked && !m.holdover, "never locked: no bridge, {m:?}");
 }
+
+/// dsync#235 (3), the besiedka cold-start log of 22.12.2026: the receive noise of that box holds
+/// the 20 s acquisition fit's sigma at 1.3-1.5 ppm, just above the 1 ppm gate. The fit was refused
+/// for good, the first engagement waited for the rate servo's lock and started on ITS word, ppm
+/// off. A refused fit must keep measuring instead: the same noise passes the gate a few seconds
+/// later, and the engagement starts on a measured frequency.
+#[test]
+fn a_refused_acquisition_fit_keeps_measuring_until_it_passes_235() {
+    let mut refused_at_20s = 0;
+    for seed in SEEDS {
+        let mut world = World::new(seed, 160_000.0);
+        // The log's grandmaster: a window every ~1.015 s; the box runs ~12 ppm off it.
+        world.sync_period_ns = 254_000_000;
+        world.gm_ppm = 0.0;
+        world.pc_ppm = 11.8;
+        let mut core = new_core(&world);
+        while !core.engaged() {
+            assert!(
+                world.t < 120 * 1_000_000_000,
+                "seed {seed:#x}: never engaged"
+            );
+            world.tick(&mut [&mut core]);
+        }
+        let fit = core.core.engaged_on_fit().unwrap_or_else(|| {
+            panic!(
+                "seed {seed:#x}: engaged at {:.1}s on the rate servo's word {:+.2}ppm (the box needs -11.8ppm)",
+                world.t as f64 / 1e9,
+                core.core.last_freq_ppm()
+            )
+        });
+        if fit.span_s > 21.0 {
+            refused_at_20s += 1;
+        }
+        assert!(
+            (fit.freq_ppm + 11.8).abs() < 3.0 * fit.sigma_ppm.max(0.5),
+            "seed {seed:#x}: engaged on {fit:?}"
+        );
+    }
+    assert!(
+        refused_at_20s >= 2,
+        "the world no longer refuses the 20 s fit: it tests nothing"
+    );
+}
