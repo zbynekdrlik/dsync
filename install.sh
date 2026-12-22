@@ -129,6 +129,8 @@ Wants=network-online.target
 Type=notify
 NotifyAccess=main
 TimeoutStartSec=120
+# dsync#241: only programs in this slice may send on the Dante leg (the leg filter of dstack).
+Slice=dleg.slice
 # Run as root for port 319, adjtimex, and RTC ioctl access
 User=root
 Group=root

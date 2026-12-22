@@ -79,6 +79,8 @@ Wants=network-online.target
 Type=notify
 NotifyAccess=main
 TimeoutStartSec=120
+# dsync#241: only programs in this slice may send on the Dante leg (the leg filter of dstack).
+Slice=dleg.slice
 User=root
 Group=root
 ExecStart=$INSTALL_DIR/$TARGET_BIN --ntp-server $NTP_SERVER
