@@ -5,6 +5,7 @@ paths:
   - "src/controller/ptp_liveness/tests.rs"
   - "src/controller/date_sync/rejoin_tests.rs"
   - "crates/dsync-ptp/src/net_linux.rs"
+  - "crates/dsync-ptp/src/net/igmp_report.rs"
   - "src/net_pcap.rs"
   - "crates/dsync-ptp/src/net_pcap.rs"
   - "crates/dsync-ptp/src/recv_errors.rs"
