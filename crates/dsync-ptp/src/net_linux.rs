@@ -32,6 +32,11 @@ pub trait PtpSocketFactory {
     /// dsync#131: what the pinned interface `name` is now (ONE name: a #212 list is walked by
     /// the backend through `net::choose_pinned`).
     fn lookup_pinned(&mut self, name: &str) -> PinnedLookup;
+    /// dsync#235: send the PTP group's IGMP report on the interface that carries `ip`
+    /// (`net::report_membership`).
+    fn report(&mut self, ip: Ipv4Addr) {
+        net::report_membership(ip);
+    }
 }
 
 /// The production factory: the default-interface resolver and the kernel-timestamped multicast
@@ -64,10 +69,13 @@ struct Joined {
     ip: Ipv4Addr,
 }
 
-/// Open the event and the general socket on `ip`. Either failing drops both.
+/// Open the event and the general socket on `ip`. Either failing drops both. Every open (the
+/// startup's, a re-join's) also sends the group's report: the kernel sends none while a second
+/// program holds the group (dsync#235).
 fn open_pair<F: PtpSocketFactory>(factory: &mut F, iface: String, ip: Ipv4Addr) -> Result<Joined> {
     let event = factory.open(PTP_EVENT_PORT, ip)?;
     let general = factory.open(PTP_GENERAL_PORT, ip)?;
+    factory.report(ip);
     Ok(Joined {
         event,
         general,
@@ -192,8 +200,12 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
             return Ok(());
         };
         // dsync#235: both sockets leave first, or the kernel's count stays above 0 and no
-        // report goes out.
-        net::refresh_group(&[&joined.event, &joined.general], joined.ip)
+        // report goes out. A second program in the group keeps it above 0 anyway: the report
+        // is also sent by ourselves.
+        let ip = joined.ip;
+        net::refresh_group(&[&joined.event, &joined.general], ip)?;
+        self.factory.report(ip);
+        Ok(())
     }
 
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome> {
@@ -307,9 +319,15 @@ mod tests {
         free_at_open: Vec<bool>,
         /// dsync#131: what each pinned interface name is now (absent = missing).
         pinned: HashMap<String, PinnedLookup>,
+        /// dsync#235: the address of every IGMP report sent.
+        reports: Vec<Ipv4Addr>,
     }
 
     impl PtpSocketFactory for ScriptedSockets {
+        fn report(&mut self, ip: Ipv4Addr) {
+            self.reports.push(ip);
+        }
+
         fn resolve_interface(&mut self) -> Result<(String, Ipv4Addr)> {
             self.resolves += 1;
             self.interfaces
@@ -396,6 +414,24 @@ mod tests {
             None,
             "nothing else queued"
         );
+    }
+
+    /// dsync#235: a second program in the group keeps the kernel's count above 0, so our own
+    /// leave and join send no report. The startup join, the refresh and the re-join each send
+    /// one themselves.
+    #[test]
+    fn every_join_and_refresh_sends_the_groups_report_itself_235() {
+        let mut net = joined(ScriptedSockets::default());
+        let started_on = net.last_join.1;
+        assert_eq!(net.factory.reports, [started_on]);
+
+        net.joined.as_mut().expect("joined").ip = Ipv4Addr::LOCALHOST;
+        net.refresh_membership().expect("the refresh");
+        assert_eq!(net.factory.reports, [started_on, Ipv4Addr::LOCALHOST]);
+
+        net.factory.interfaces = VecDeque::from([Ok(("eth1".to_string(), ETH1))]);
+        net.rejoin(TrustedPtp::Silent).expect("the re-join");
+        assert_eq!(net.factory.reports, [started_on, Ipv4Addr::LOCALHOST, ETH1]);
     }
 
     #[test]

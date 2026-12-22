@@ -56,6 +56,7 @@ struct PortPair {
 }
 
 impl PtpSocketFactory for PortPair {
+    fn report(&mut self, _ip: Ipv4Addr) {}
     fn resolve_interface(&mut self) -> Result<(String, Ipv4Addr)> {
         Ok(("lo".into(), LOOPBACK))
     }
