@@ -132,6 +132,22 @@ jobs:
       group: dsync-gate
       cancel-in-progress: false
     steps:
+      # A cancelled run can leave its measuring program running for the rest of its hour, and the
+      # file of a running program cannot be overwritten, so the download below failed
+      # (22.12.2026). One gate runs at a time, so any that runs now is a leftover.
+      - name: Stop a measurement left by a cancelled run
+        run: |
+          left='^\./candidate/dante-stack-dev'
+          if pkill -KILL -u "$(id -u)" -f "$left"; then
+            echo "stopped a measurement left by a cancelled run"
+          fi
+          for _ in $(seq 1 50); do
+            pgrep -u "$(id -u)" -f "$left" > /dev/null || exit 0
+            sleep 0.1
+          done
+          echo "::error title=Leftover measurement::a measurement of a cancelled run does not stop"
+          exit 1
+
       - uses: actions/download-artifact@v4
         with:
           name: gate-candidate
