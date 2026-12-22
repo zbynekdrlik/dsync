@@ -381,6 +381,40 @@ class GateWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(job_min, measure_min + step_min + 10,
                                 (job_min, measure_min, step_min))
 
+    def test_a_measurement_left_by_a_cancelled_run_is_stopped_first_235(self):
+        # 22.12.2026: a cancelled gate left its measuring program running on companion. Linux does
+        # not let a running program's file be overwritten, so the next two runs could not unpack
+        # their candidate ("Artifact download failed after 5 retries").
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        import textwrap
+
+        gate = self.text[self.text.index("\n  gate:\n"):]
+        step = re.search(r"- name: Stop a measurement left by a cancelled run\n        run: \|\n"
+                         r"((?:          .*\n|\n)+)", gate)
+        self.assertIsNotNone(step, "no step stops a leftover measurement")
+        self.assertLess(step.start(), gate.index("actions/download-artifact"))
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "candidate"))
+            tool = os.path.join(d, "candidate", "dante-stack-dev-test")
+            shutil.copy(shutil.which("sleep"), tool)
+            script = os.path.join(d, "step.sh")
+            with open(script, "w") as f:
+                f.write(textwrap.dedent(step.group(1)))
+            left = subprocess.Popen(["./candidate/dante-stack-dev-test", "60"], cwd=d)
+            try:
+                for _ in range(2):  # the second time there is nothing left to stop
+                    r = subprocess.run(["bash", "-e", script], cwd=d, capture_output=True,
+                                       text=True, timeout=30)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(left.wait(timeout=5), -9)
+                open(tool, "ab").close()
+            finally:
+                left.kill()
+                left.wait()
+
     def test_never_on_pull_request(self):
         self.assertNotRegex(self.text, r"(?m)^\s*pull_request(_target)?\s*:")
 
