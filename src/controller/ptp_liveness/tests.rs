@@ -1374,18 +1374,45 @@ fn a_set_interface_leaves_no_choice_open_243() {
 }
 
 #[test]
-fn an_allowlist_that_names_one_network_is_a_choice_243() {
+fn an_allowlist_is_a_choice_only_when_it_names_the_joined_network_243() {
     let (mut c, st) = songs_snv(MockPtpNetwork::new());
     c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
-    c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.7.0/24".to_string()]);
-    assert_eq!(alternatives(&mut c, &st), None);
-    // One that covers two equal networks leaves it to the OS's order.
+    // Joined on the LAN (the Linux and Winsock paths do not pick by the allowlist). The exact
+    // one names the Dante network; the broad one covers both and prefers Dante's longer prefix.
+    for entry in ["10.77.7.0/24", "10.77.0.0/16"] {
+        c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&[entry.to_string()]);
+        c.set_ptp_interface(None, "lan", SONGS_LAN);
+        assert_eq!(
+            alternatives(&mut c, &st),
+            Some(vec!["10.77.7.26".to_string()]),
+            "{entry}, joined on the LAN"
+        );
+        c.note_rejoined(&dante_outcome(), 0);
+        assert_eq!(alternatives(&mut c, &st), None, "{entry}, joined on Dante");
+    }
+    // Two equal networks: the allowlist decides nothing.
     c.ptp_liveness.rig_nets_lookup = Some(|| vec![(SONGS_LAN, 24), (SONGS_DANTE, 24)]);
-    c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.0.0/16".to_string()]);
     assert_eq!(
         alternatives(&mut c, &st),
-        Some(vec!["10.77.7.26".to_string()])
+        Some(vec!["10.77.9.26".to_string()])
     );
+}
+
+#[test]
+fn a_joined_card_that_is_no_rig_card_names_the_rig_cards_243() {
+    let docker = Ipv4Addr::new(172, 17, 0, 1);
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
+    c.set_ptp_interface(None, "docker0", docker);
+    assert_eq!(
+        alternatives(&mut c, &st),
+        Some(vec!["10.77.9.26".to_string(), "10.77.7.26".to_string()])
+    );
+    // The joined card without a link leaves the listing: the answer does not flap.
+    c.set_ptp_interface(None, "lan", SONGS_LAN);
+    let before = alternatives(&mut c, &st);
+    c.ptp_liveness.rig_nets_lookup = Some(|| vec![(SONGS_DANTE, 24)]);
+    assert_eq!(alternatives(&mut c, &st), before);
 }
 
 #[test]

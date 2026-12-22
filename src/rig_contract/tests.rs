@@ -492,6 +492,16 @@ fn an_external_hyper_v_switch_is_a_real_interface_243() {
     assert!(is_virtual_interface("vEthernet (Default Switch)"));
     assert!(is_virtual_interface("vEthernet (WSL (Hyper-V firewall))"));
     assert!(is_virtual_interface("veth12ab"));
+    for tool in [
+        "vEthernet (nat)",
+        "VMware Network Adapter VMnet8",
+        "VirtualBox Host-Only Network",
+        "ZeroTier One [8056c2e21c000001]",
+        "OpenVPN TAP-Windows6",
+        "WireGuard Tunnel",
+    ] {
+        assert!(is_virtual_interface(tool), "{tool}");
+    }
     for real in ["Ethernet", "Dante70", "Wi-Fi", "enp2s0.70"] {
         assert!(!is_virtual_interface(real), "{real}");
     }
