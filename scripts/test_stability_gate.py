@@ -399,12 +399,17 @@ class GateWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, "candidate"))
             tool = os.path.join(d, "candidate", "dante-stack-dev-test")
-            shutil.copy(shutil.which("sleep"), tool)
+            # Not a copy of `sleep`: where the coreutils are one program that goes by its name,
+            # the renamed copy exits at once.
+            shutil.copy(shutil.which("bash"), tool)
             script = os.path.join(d, "step.sh")
             with open(script, "w") as f:
                 f.write(textwrap.dedent(step.group(1)))
-            left = subprocess.Popen(["./candidate/dante-stack-dev-test", "60"], cwd=d)
+            left = subprocess.Popen(["./candidate/dante-stack-dev-test", "-c", "read -t 60"],
+                                    cwd=d, stdin=subprocess.PIPE)
             try:
+                with self.assertRaises(OSError):  # the failure of 22.12.: "Text file busy"
+                    open(tool, "ab").close()
                 for _ in range(2):  # the second time there is nothing left to stop
                     r = subprocess.run(["bash", "-e", script], cwd=d, capture_output=True,
                                        text=True, timeout=30)
@@ -414,6 +419,7 @@ class GateWorkflowTests(unittest.TestCase):
             finally:
                 left.kill()
                 left.wait()
+                left.stdin.close()
 
     def test_never_on_pull_request(self):
         self.assertNotRegex(self.text, r"(?m)^\s*pull_request(_target)?\s*:")
