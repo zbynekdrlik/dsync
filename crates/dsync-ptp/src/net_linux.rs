@@ -16,7 +16,7 @@ use crate::net::{self, PinnedLookup};
 use crate::network::{PtpNetwork, RejoinOutcome, TrustedPtp};
 use crate::ptp::{PTP_EVENT_PORT, PTP_GENERAL_PORT};
 use anyhow::Result;
-use log::info;
+use log::{info, warn};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::SystemTime;
@@ -199,8 +199,11 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
             return Ok(());
         };
         // dsync#235: both sockets leave first, or the kernel's count stays above 0 and no
-        // report goes out.
-        net::refresh_group(&[&joined.event, &joined.general], joined.ip)
+        // report goes out. A second program in the group keeps it above 0 anyway: the report
+        // is also sent by ourselves.
+        let ip = joined.ip;
+        net::refresh_group(&[&joined.event, &joined.general], ip)?;
+        self.factory.report(ip)
     }
 
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome> {
@@ -262,6 +265,10 @@ impl<F: PtpSocketFactory> UdpPtpNetwork<F> {
             "Joined Multicast Groups on {} ({}) - Kernel timestamping (rejoin)",
             iface, ip
         );
+        // dsync#235: the join sends no report while a second program holds the group.
+        if let Err(e) = self.factory.report(ip) {
+            warn!("[NET] {e:#}");
+        }
         let changed = self.last_join.0 != iface || self.last_join.1 != ip;
         self.joined = Some(joined);
         self.last_join = (iface.clone(), ip);

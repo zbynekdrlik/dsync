@@ -194,3 +194,20 @@ At boot mbc-snv's Npcap listed only `NPF_Loopback`. The unpinned startup's `?` e
 - Any NEW startup `?` between the logger and the sync loop is the same class of bug. Ask: can it
   fail for a boot race? If so, degrade and let a running loop retry.
 
+## A second program in the group holds the kernel's IGMP report back (#235, v1.35.29)
+
+The kernel keeps one membership per interface and group with a user COUNT, and reports only when
+it goes 0 to 1. With another holder on the interface (an app's in-process follower beside the
+service) our leave + join, in the 60 s refresh AND in the re-join, sends nothing: without a querier
+the switch ages the port out after 260 s and no re-join brings PTP back (besiedka 22.12.2026:
+8 min 40 s without PTP). So `net::report_membership` (`net/igmp_report.rs`) sends the IGMPv3 report
+itself after every refresh and re-join, on all three receive paths.
+
+- It needs a raw socket (root / administrator). The service has it; an unprivileged app goes on
+  without (one INFO line). One privileged reporter per interface serves every program on it. Two
+  unprivileged followers with no service there still defeat each other.
+- A third socket's source filter cannot force a report: the interface filter is the union of all
+  holders, so nothing changes.
+- Proof without a switch: `sudo unshare -n`, a veth pair, `AF_PACKET` on the far end, a second
+  socket holding the group. dev1 has no right to a namespace; companion has.
+

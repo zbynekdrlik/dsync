@@ -47,6 +47,9 @@ pub fn send_report(interface_ip: Ipv4Addr) -> std::io::Result<()> {
     socket.bind(&SocketAddrV4::new(interface_ip, 0).into())?;
     socket.set_multicast_if_v4(&interface_ip)?;
     socket.set_multicast_ttl_v4(1)?;
+    // Internetwork Control, as the kernel marks its own IGMP (Windows sets no TOS here).
+    #[cfg(unix)]
+    socket.set_tos(0xc0)?;
     set_router_alert(&socket)?;
     let to = SocketAddrV4::new(IGMPV3_ROUTERS, 0);
     socket.send_to(&membership_report(PTP_GROUP), &to.into())?;
@@ -117,6 +120,19 @@ mod tests {
             membership_report(PTP_GROUP),
             [0x22, 0, 0xf8, 0x7c, 0, 0, 0, 1, 4, 0, 0, 0, 224, 0, 1, 129]
         );
+    }
+
+    /// The real socket calls: on Windows the CI runner is an administrator, so the send itself
+    /// must work; an unprivileged Linux run stops at the raw socket, which is tolerated.
+    #[test]
+    fn the_report_goes_out_through_a_real_socket_235() {
+        #[cfg(windows)]
+        {
+            let (_, ip) = crate::net::get_default_interface().expect("an interface");
+            send_report(ip).expect("an administrator sends the report");
+        }
+        #[cfg(not(windows))]
+        report_membership(Ipv4Addr::LOCALHOST).expect("sent, or no right to a raw socket");
     }
 
     #[test]
