@@ -1455,3 +1455,38 @@ fn the_networks_are_listed_at_most_every_thirty_seconds_243() {
     }
     assert_eq!(LOOKS.load(Ordering::SeqCst), 3, "at 0, 30 and 60 s");
 }
+
+#[test]
+fn an_allowlist_on_the_joined_network_with_two_addresses_is_a_choice_243() {
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(|| {
+        vec![
+            (SONGS_LAN, 23),
+            (Ipv4Addr::new(10, 77, 9, 27), 23),
+            (SONGS_DANTE, 24),
+        ]
+    });
+    c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.9.0/24".to_string()]);
+    assert_eq!(alternatives(&mut c, &st), None);
+}
+
+#[test]
+fn a_listing_that_hangs_leaves_no_answer_about_another_card_243() {
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
+    assert!(alternatives(&mut c, &st).is_some());
+    // The next listing never answers.
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let t0 = Instant::now();
+    c.ptp_liveness.choice_look = Some((t0, SONGS_LAN));
+    c.ptp_liveness.choice_rx = Some(rx);
+    c.note_interface_choice(t0);
+    assert_eq!(c.ptp_liveness.alternatives, vec![SONGS_DANTE]);
+    // Joined on Dante meanwhile: "PTP could also be read on 10.77.7.26" would be nonsense.
+    c.note_rejoined(&dante_outcome(), 0);
+    c.note_interface_choice(t0 + Duration::from_secs(1));
+    assert_eq!(st.read().expect("status").ptp_interface_alternatives, None);
+    assert!(!c.ptp_liveness.choice_slow_warned);
+    c.note_interface_choice(t0 + Duration::from_secs(30));
+    assert!(c.ptp_liveness.choice_slow_warned);
+}

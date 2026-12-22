@@ -489,6 +489,7 @@ fn an_unset_interface_on_a_pc_with_two_rig_networks_is_a_warning_243() {
 #[test]
 fn an_external_hyper_v_switch_is_a_real_interface_243() {
     assert!(!is_virtual_interface("vEthernet (External)"));
+    assert!(!is_virtual_interface("vEthernet (National LAN)"));
     assert!(is_virtual_interface("vEthernet (Default Switch)"));
     assert!(is_virtual_interface("vEthernet (WSL (Hyper-V firewall))"));
     assert!(is_virtual_interface("veth12ab"));

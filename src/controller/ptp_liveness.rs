@@ -89,6 +89,8 @@ pub(super) struct PtpLiveness {
     pub(super) choice_look: Option<(Instant, Ipv4Addr)>,
     /// dsync#243: the listing that runs now, on its own thread.
     pub(super) choice_rx: Option<std::sync::mpsc::Receiver<Vec<(Ipv4Addr, u8)>>>,
+    /// dsync#243: the WARN about a listing that does not end was given for this one.
+    pub(super) choice_slow_warned: bool,
     /// dsync#243: the alternatives published last (`/status.ptp_interface_alternatives`).
     pub(super) alternatives: Vec<Ipv4Addr>,
     /// dsync#243: how the rig addresses are listed (no container, VPN or link-local one); `None`
@@ -609,7 +611,24 @@ where
                     let others = self.interface_alternatives(joined, &nets);
                     self.publish_alternatives(Some(joined), others);
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // A listing that hangs never leaves an answer about another card standing.
+                    if let Some((at, ip)) = self.ptp_liveness.choice_look {
+                        if ip != joined {
+                            self.publish_alternatives(None, Vec::new());
+                        }
+                        if !self.ptp_liveness.choice_slow_warned
+                            && now.saturating_duration_since(at) >= GM_FOLLOW_LOOK_EVERY
+                        {
+                            self.ptp_liveness.choice_slow_warned = true;
+                            warn!(
+                                "[NET] listing this PC's networks takes longer than {}s",
+                                GM_FOLLOW_LOOK_EVERY.as_secs()
+                            );
+                        }
+                    }
+                    return;
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.ptp_liveness.choice_rx = None;
                 }
@@ -632,7 +651,10 @@ where
                 // The receiver is gone when the interface was set meanwhile: nobody asks.
                 let _ = tx.send(list());
             }) {
-            Ok(_) => self.ptp_liveness.choice_rx = Some(rx),
+            Ok(_) => {
+                self.ptp_liveness.choice_rx = Some(rx);
+                self.ptp_liveness.choice_slow_warned = false;
+            }
             Err(e) => warn!(
                 "[NET] cannot list this PC's networks: {e} -- next look in {}s",
                 GM_FOLLOW_LOOK_EVERY.as_secs()
@@ -641,8 +663,7 @@ where
     }
 
     /// dsync#243 — what else than `joined` PTP could be read on (pure over `nets`). Nothing when
-    /// the `gm_allowlist` names the joined network and no other as the best match: the operator
-    /// chose it.
+    /// every best match of the `gm_allowlist` is on the joined network: the operator chose it.
     fn interface_alternatives(&self, joined: Ipv4Addr, nets: &[(Ipv4Addr, u8)]) -> Vec<Ipv4Addr> {
         let home = nets
             .iter()
@@ -661,9 +682,15 @@ where
             .iter()
             .map(|&(ip, prefix)| (ip, Some(crate::net::netmask_of(prefix))))
             .collect();
-        match self.gm_allowlist.best_interface_matches(&candidates)[..] {
-            [only] if nets[only].0 == joined => Vec::new(),
-            _ => others,
+        let best = self.gm_allowlist.best_interface_matches(&candidates);
+        let chosen = !best.is_empty()
+            && best
+                .iter()
+                .all(|&i| crate::net::on_subnet(home.ip, home.prefix, nets[i].0));
+        if chosen {
+            Vec::new()
+        } else {
+            others
         }
     }
 

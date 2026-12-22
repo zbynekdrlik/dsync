@@ -255,7 +255,7 @@ pub fn is_virtual_interface(name: &str) -> bool {
     ];
     let n = name.to_ascii_lowercase();
     if let Some(switch) = n.strip_prefix("vethernet (") {
-        return ["wsl", "default switch", "nat"]
+        return ["wsl", "default switch", "nat)"]
             .iter()
             .any(|p| switch.starts_with(p));
     }
