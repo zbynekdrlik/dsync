@@ -574,10 +574,10 @@ pub struct SyncStatus {
     pub gm_on_pinned_subnet: Option<bool>,
 
     /// dsync#243: no interface is set (`system.interface` / `--interface`) although this PC has
-    /// more than one rig network, so the OS's listing order chose where PTP is read: the rig
-    /// IPv4 addresses it could be read on instead of `ptp_interface_ip`. `null` when an
-    /// interface is set, when `gm_allowlist` names one network, when there is no other one, until
-    /// joined, and in a pre-1.35.30 blob.
+    /// more than one network, so the OS's listing order chose where PTP is read: the IPv4
+    /// addresses it could be read on instead of `ptp_interface_ip`. `null` when an interface is
+    /// set, when `gm_allowlist` names exactly the joined network, when there is no other one,
+    /// until joined, and in a pre-1.35.30 blob.
     #[serde(default)]
     pub ptp_interface_alternatives: Option<Vec<String>>,
 

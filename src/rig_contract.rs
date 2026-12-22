@@ -227,10 +227,15 @@ pub fn config_machine(raw: Option<&serde_json::Value>) -> (Option<MachineConfig>
 }
 
 /// A virtual interface that is never a rig network: containers, bridges, VMs, VPN overlays (the
-/// Linux names; on Windows the internal switches of WSL and Hyper-V, never an external switch,
+/// Linux names; on Windows also the internal switches of WSL, Hyper-V and Docker, never an external switch,
 /// which carries the PC's real address).
 pub fn is_virtual_interface(name: &str) -> bool {
-    const PREFIXES: [&str; 16] = [
+    const PREFIXES: [&str; 21] = [
+        "vmware network adapter",
+        "virtualbox",
+        "zerotier",
+        "openvpn",
+        "wireguard",
         "docker",
         "br-",
         "veth",
@@ -250,7 +255,9 @@ pub fn is_virtual_interface(name: &str) -> bool {
     ];
     let n = name.to_ascii_lowercase();
     if let Some(switch) = n.strip_prefix("vethernet (") {
-        return switch.starts_with("wsl") || switch.starts_with("default switch");
+        return ["wsl", "default switch", "nat"]
+            .iter()
+            .any(|p| switch.starts_with(p));
     }
     PREFIXES.iter().any(|p| n.starts_with(p))
 }

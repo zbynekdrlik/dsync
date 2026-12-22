@@ -1331,10 +1331,24 @@ fn a_grandmaster_on_the_joined_lan_is_never_called_off_the_subnet_243() {
     );
 }
 
+/// One look of `c` at `now`, until the listing thread's answer is taken.
+fn look(c: &mut TestController, now: Instant) {
+    c.note_interface_choice(now);
+    let started = Instant::now();
+    while c.ptp_liveness.choice_rx.is_some() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no listing came"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        c.note_interface_choice(now);
+    }
+}
+
 /// The published alternatives after one look of `c`.
 fn alternatives(c: &mut TestController, st: &Arc<RwLock<SyncStatus>>) -> Option<Vec<String>> {
     c.ptp_liveness.choice_look = None;
-    c.note_interface_choice(c.last_ptp_packet);
+    look(c, c.last_ptp_packet);
     st.read()
         .expect("status")
         .ptp_interface_alternatives
@@ -1437,7 +1451,7 @@ fn the_networks_are_listed_at_most_every_thirty_seconds_243() {
     c.ptp_liveness.rig_nets_lookup = Some(counted);
     let t0 = Instant::now();
     for s in 0..=60 {
-        c.note_interface_choice(t0 + Duration::from_secs(s));
+        look(&mut c, t0 + Duration::from_secs(s));
     }
     assert_eq!(LOOKS.load(Ordering::SeqCst), 3, "at 0, 30 and 60 s");
 }

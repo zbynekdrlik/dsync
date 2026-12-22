@@ -159,14 +159,11 @@ pub fn nic_for_gm(gm: Ipv4Addr, joined: Ipv4Addr, nics: &[(Ipv4Addr, u8)]) -> Op
     best.map(|(ip, _)| ip)
 }
 
-/// dsync#243 — the rig addresses PTP could be read on instead of `joined`: those on another
-/// network than `joined`'s, each network once (its first address). Empty when `joined` is not
-/// listed (its network is unknown).
-pub fn other_networks(joined: Ipv4Addr, nics: &[(Ipv4Addr, u8)]) -> Vec<Ipv4Addr> {
-    let Some(&home) = nics.iter().find(|(ip, _)| *ip == joined) else {
-        return Vec::new();
-    };
-    let mut seen: Vec<(Ipv4Addr, u8)> = vec![home];
+/// dsync#243 — the addresses in `nics` PTP could be read on instead of `joined`: those on another
+/// network than `joined`'s, each network once (its first address). `joined` need not be listed
+/// (a virtual card, or one that lost its link).
+pub fn other_networks(joined: JoinedSubnet, nics: &[(Ipv4Addr, u8)]) -> Vec<Ipv4Addr> {
+    let mut seen: Vec<(Ipv4Addr, u8)> = vec![(joined.ip, joined.prefix)];
     for &(ip, prefix) in nics {
         if !seen
             .iter()

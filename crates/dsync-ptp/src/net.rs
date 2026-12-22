@@ -76,7 +76,7 @@ pub fn pick_default_interface(
 
 /// dsync#230 — whether the interface `name` is wireless: its name says so (Linux `wlan0`, a
 /// Windows friendly name `Wi-Fi`), or it is one of `wireless_ids` ([`wireless_adapter_ids`]: on
-/// Windows `if_addrs` names an adapter by its GUID, which never says so).
+/// Windows [`get_default_interface`] names an adapter by its GUID, which never says so).
 pub fn is_wireless_interface(name: &str, wireless_ids: &[String]) -> bool {
     let lower = name.to_lowercase();
     lower.contains("wireless")
@@ -811,7 +811,7 @@ mod tests {
         // Error case is acceptable on minimal test environments
     }
 
-    /// dsync#230 (alex-nb): on Windows `if_addrs` names an adapter by its GUID, so a Wi-Fi is
+    /// dsync#230 (alex-nb): on Windows an adapter is named by its GUID here, so a Wi-Fi is
     /// only known as wireless by the adapter list (IEEE 802.11 type, or its friendly name). The
     /// default interface skips it even when it is listed before the Dante NIC.
     #[test]

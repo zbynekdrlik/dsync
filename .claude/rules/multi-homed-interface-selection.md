@@ -134,7 +134,7 @@ only through switch flooding.
 - `net::get_default_interface()` — first non-wireless bindable IPv4 NIC (the OS default). This is the
   FALLBACK / default-interface hint, and on a multi-homed box it can be the WRONG NIC.
   Wireless = the name (`wlan0`, a friendly `Wi-Fi`) OR, on Windows, an adapter of `IfType` 71
-  (IEEE 802.11) matched by GUID (#230): `if_addrs` names a Windows adapter by its GUID, so the
+  (IEEE 802.11) matched by GUID (#230): `net::iface_id` gives a Windows adapter's GUID, so the
   name rule alone never fired there. The choice is the pure `net::pick_default_interface`.
 - `NpcapPtpNetwork::new(interface_name, gm_allowlist)` (`net_pcap.rs`, Windows-only) — the real
   Windows PTP capture. It calls `find_ptp_capture_device(gm_allowlist, fallback_name)` which
@@ -262,8 +262,8 @@ SNV's grandmaster sends PTP from two ports, on the Dante VLAN (10.77.7.10) and o
 (10.77.9.10). An unpinned PC with both networks stays on the card the OS lists first, and #239's
 move cannot help: the grandmaster IS on the joined subnet. dsync does not guess which card is the
 Dante one (owner, #131). It says so instead: `/status.ptp_interface_alternatives`, a `warn` problem
-in `/api/status` and one WARN. The cure is `system.interface`; a `gm_allowlist` that names one of the
-networks also counts as a choice.
+in `/api/status` and one WARN. The cure is `system.interface`; a `gm_allowlist` whose one best
+match is the joined network also counts as a choice (only Npcap picks its card by the allowlist).
 - `if-addrs` 0.10 read a prefix that does not end on a byte one bit too long on Windows
   (10.77.9.26/23 came out as /32), so SNV's LAN looked off-subnet. Use `prefixlen` of 0.16, and
   `net::iface_id` for the adapter GUID: `Interface.name` is the friendly name on Windows now.
