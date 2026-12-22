@@ -80,7 +80,8 @@ impl LoopState {
 ///   reason is the problem text).
 /// - `warn`: still starting, not phase-locked without an alarm (acquiring, or the phase beyond
 ///   the lock bound), UTC alignment not maintained, an NTP step storm, the date correction
-///   falling behind, an allowlist failing open, the NTP master's wall not placed yet.
+///   falling behind, an allowlist failing open, no PTP interface set on a PC with more than one
+///   rig network, the NTP master's wall not placed yet.
 /// - `ok` otherwise, with no problems.
 pub fn judge(status: &SyncStatus, loop_state: LoopState) -> (Health, Vec<String>) {
     let mut bad = Vec::new();
@@ -138,6 +139,14 @@ pub fn judge(status: &SyncStatus, loop_state: LoopState) -> (Health, Vec<String>
         warn.push(format!(
             "gm_allowlist fails open (no entry works, any grandmaster is accepted): {}",
             status.gm_allowlist_unresolved.join(", ")
+        ));
+    }
+    if let Some(others) = status.ptp_interface_alternatives.as_ref() {
+        warn.push(format!(
+            "no PTP interface is set: PTP is read on {}, this PC also has {} (set \
+             system.interface to the Dante card)",
+            status.ptp_interface_ip.as_deref().unwrap_or("no address"),
+            others.join(", ")
         ));
     }
     if status.ntp_server_unsynchronized {
@@ -218,7 +227,8 @@ pub fn config_machine(raw: Option<&serde_json::Value>) -> (Option<MachineConfig>
 }
 
 /// A virtual interface that is never a rig network: containers, bridges, VMs, VPN overlays (the
-/// Linux names; a Windows adapter is named by its GUID, so name it in `machine.addresses`).
+/// Linux names; on Windows the internal switches of WSL and Hyper-V, never an external switch,
+/// which carries the PC's real address).
 pub fn is_virtual_interface(name: &str) -> bool {
     const PREFIXES: [&str; 16] = [
         "docker",
@@ -239,6 +249,9 @@ pub fn is_virtual_interface(name: &str) -> bool {
         "podman",
     ];
     let n = name.to_ascii_lowercase();
+    if let Some(switch) = n.strip_prefix("vethernet (") {
+        return switch.starts_with("wsl") || switch.starts_with("default switch");
+    }
     PREFIXES.iter().any(|p| n.starts_with(p))
 }
 
@@ -286,6 +299,22 @@ pub fn local_ipv4() -> Vec<Ipv4Addr> {
             .filter(|i| !is_virtual_interface(&i.name))
             .filter_map(|i| match i.ip() {
                 std::net::IpAddr::V4(v4) => Some(v4),
+                _ => None,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// dsync#243 — this PC's rig addresses with their prefixes: [`local_ipv4`]'s interfaces,
+/// filtered by [`is_rig_address`]; empty when the list cannot be read.
+pub fn local_rig_nets() -> Vec<(Ipv4Addr, u8)> {
+    match if_addrs::get_if_addrs() {
+        Ok(ifaces) => ifaces
+            .into_iter()
+            .filter(|i| i.is_oper_up() && !is_virtual_interface(&i.name))
+            .filter_map(|i| match i.addr {
+                if_addrs::IfAddr::V4(v4) if is_rig_address(v4.ip) => Some((v4.ip, v4.prefixlen)),
                 _ => None,
             })
             .collect(),

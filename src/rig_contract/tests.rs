@@ -483,3 +483,16 @@ fn an_unset_interface_on_a_pc_with_two_rig_networks_is_a_warning_243() {
         assert!(p[0].contains(part), "{part} in {:?}", p[0]);
     }
 }
+
+/// dsync#243 — a Windows adapter is listed by its friendly name now: an external Hyper-V switch
+/// carries the PC's real address, the internal ones never do.
+#[test]
+fn an_external_hyper_v_switch_is_a_real_interface_243() {
+    assert!(!is_virtual_interface("vEthernet (External)"));
+    assert!(is_virtual_interface("vEthernet (Default Switch)"));
+    assert!(is_virtual_interface("vEthernet (WSL (Hyper-V firewall))"));
+    assert!(is_virtual_interface("veth12ab"));
+    for real in ["Ethernet", "Dante70", "Wi-Fi", "enp2s0.70"] {
+        assert!(!is_virtual_interface(real), "{real}");
+    }
+}

@@ -148,6 +148,7 @@ The stable fields a monitor reads:
 | `ptp_interface_ip` | IPv4 string, or `null` | The IPv4 of the interface the PTP receive path joined; `null` until joined. |
 | `interfaces_configured` | list of strings, or `null` | The pinned interfaces (`system.interface` / `--interface`), in order; `null` when not pinned. Since 1.35.16. |
 | `ptp_interface_name` | string, or `null` | The listed interface the PTP receive path joined, as configured; `null` when not pinned or not joined. Since 1.35.16. |
+| `ptp_interface_alternatives` | list of strings, or `null` | No interface is set although this PC has more than one rig network: the addresses PTP could be read on instead of `ptp_interface_ip`; `health` is then `warn`. `null` when one is set, when `gm_allowlist` names one network, or with one network. Since 1.35.30. |
 | `arrival_latency_steps` | integer | Arrival-latency steps since start: the phase error shifted by more than 300 µs and held 3 windows while locked, i.e. the NIC's delivery delay changed (a USB NIC under a changing inbound load). Report-only; the first step per direction is a WARN naming the NIC. Since 1.35.19. |
 | `gm_allowlist_fail_open` | bool | `true` when no `gm_allowlist` entry works (every hostname failed to resolve and no IPv4/CIDR entry is set): the list fails open and ANY grandmaster is accepted, with a WARN each re-resolve, until a name resolves. `gm_allowlist_unresolved` names the dead entries. Since 1.35.20. |
 

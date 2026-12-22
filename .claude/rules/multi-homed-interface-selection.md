@@ -255,3 +255,15 @@ nothing checked that it named the right leg.
   `(still, N min)` every minute, and an INFO when it ends.
 - The fix on a box is config. When the pin comes from the unit's `--interface`, change the flag:
   the CLI wins over `system.interface`, so editing config.json alone changes nothing.
+
+## No interface set, two rig networks (#243, v1.35.30)
+
+SNV's grandmaster sends PTP from two ports, on the Dante VLAN (10.77.7.10) and on the LAN
+(10.77.9.10). An unpinned PC with both networks stays on the card the OS lists first, and #239's
+move cannot help: the grandmaster IS on the joined subnet. dsync does not guess which card is the
+Dante one (owner, #131). It says so instead: `/status.ptp_interface_alternatives`, a `warn` problem
+in `/api/status` and one WARN. The cure is `system.interface`; a `gm_allowlist` that names one of the
+networks also counts as a choice.
+- `if-addrs` 0.10 read a prefix that does not end on a byte one bit too long on Windows
+  (10.77.9.26/23 came out as /32), so SNV's LAN looked off-subnet. Use `prefixlen` of 0.16, and
+  `net::iface_id` for the adapter GUID: `Interface.name` is the friendly name on Windows now.

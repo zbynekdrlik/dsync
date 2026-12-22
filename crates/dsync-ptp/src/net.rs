@@ -10,7 +10,8 @@ mod igmp_report;
 mod pinned_list;
 pub use gm_subnet::{
     describe_off as describe_gm_off_subnet, gm_on_pinned_subnet, ipv4_prefix_of, local_ipv4_nets,
-    nic_for_gm, on_subnet, GmSubnetEvent, GmSubnetGuard, JoinedSubnet, GM_SUBNET_WARN_EVERY,
+    netmask_of, nic_for_gm, on_subnet, other_networks, GmSubnetEvent, GmSubnetGuard, JoinedSubnet,
+    GM_SUBNET_WARN_EVERY,
 };
 pub use igmp_report::report_membership;
 pub use pinned_list::{
@@ -18,14 +19,23 @@ pub use pinned_list::{
     PinnedChoice, PinnedOrder,
 };
 
+/// The OS's identifier of an interface: its name on Linux, the adapter GUID on Windows (Npcap's
+/// device names carry it). `Interface.name` is the friendly name on Windows in if-addrs 0.16, the GUID in 0.10.
+fn iface_id(iface: &if_addrs::Interface) -> &str {
+    #[cfg(windows)]
+    return &iface.adapter_name;
+    #[cfg(not(windows))]
+    &iface.name
+}
+
 /// The first non-wireless bindable IPv4 interface (the OS default), else the first wireless one.
-/// The name is as `if_addrs` lists it: the interface name on Linux, the adapter GUID on Windows.
+/// The name is [`iface_id`]: the interface name on Linux, the adapter GUID on Windows.
 pub fn get_default_interface() -> Result<(String, Ipv4Addr)> {
     let ifaces = if_addrs::get_if_addrs()?;
     let candidates: Vec<(String, Ipv4Addr)> = ifaces
         .iter()
         .filter_map(|iface| match iface.addr.ip() {
-            IpAddr::V4(ip) => Some((iface.name.clone(), ip)),
+            IpAddr::V4(ip) => Some((iface_id(iface).to_string(), ip)),
             _ => None,
         })
         .collect();
@@ -431,7 +441,7 @@ pub fn interface_with_ip(ip: Ipv4Addr) -> Option<String> {
     ifaces
         .into_iter()
         .find(|iface| iface.ip() == IpAddr::V4(ip))
-        .map(|iface| iface.name)
+        .map(|iface| iface_id(&iface).to_string())
 }
 
 /// dsync#112 — the Windows PTP capture choice, pure so Linux CI tests it. `by_rule` is

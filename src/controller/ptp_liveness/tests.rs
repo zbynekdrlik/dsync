@@ -1379,7 +1379,8 @@ fn an_allowlist_that_names_one_network_is_a_choice_243() {
     c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
     c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.7.0/24".to_string()]);
     assert_eq!(alternatives(&mut c, &st), None);
-    // One that covers both networks leaves it to the OS's order.
+    // One that covers two equal networks leaves it to the OS's order.
+    c.ptp_liveness.rig_nets_lookup = Some(|| vec![(SONGS_LAN, 24), (SONGS_DANTE, 24)]);
     c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.0.0/16".to_string()]);
     assert_eq!(
         alternatives(&mut c, &st),

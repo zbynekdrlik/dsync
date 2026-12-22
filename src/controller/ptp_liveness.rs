@@ -84,8 +84,11 @@ pub(super) struct PtpLiveness {
     /// dsync#239: how the local addresses are listed; `None` = the OS
     /// (`net::local_ipv4_nets`). A test sets its own.
     pub(super) nets_lookup: Option<NetsLookup>,
-    /// dsync#243: the last look at which rig networks this PC has (an unpinned node).
-    pub(super) choice_look: Option<Instant>,
+    /// dsync#243: the last look at which rig networks this PC has (an unpinned node), and the
+    /// address joined then.
+    pub(super) choice_look: Option<(Instant, Ipv4Addr)>,
+    /// dsync#243: the alternatives published last (`/status.ptp_interface_alternatives`).
+    pub(super) alternatives: Vec<Ipv4Addr>,
     /// dsync#243: how the rig addresses are listed (no container, VPN or link-local one); `None`
     /// = the OS (`rig_contract::local_rig_nets`). A test sets its own.
     pub(super) rig_nets_lookup: Option<NetsLookup>,
@@ -542,6 +545,14 @@ where
         .into_iter()
         .filter(|(ip, _)| !refused.contains(ip))
         .collect();
+        // The listing knows a prefix the join did not: the joined NIC is on the grandmaster's
+        // subnet, so there is nothing to move and nothing to warn about (dsync#243).
+        if let Some(&(ip, prefix)) = nets.iter().find(|(ip, _)| *ip == joined) {
+            if prefix > 0 && crate::net::on_subnet(ip, prefix, gm) {
+                self.ptp_liveness.joined_subnet = Some(crate::net::JoinedSubnet { ip, prefix });
+                return;
+            }
+        }
         let Some(target) = crate::net::nic_for_gm(gm, joined, &nets) else {
             // Once per grandmaster address: a node with no NIC on its subnet hears it by routing
             // or flooding only, which a pin cannot fix either.
@@ -573,8 +584,62 @@ where
         }
     }
 
-    /// dsync#243 — every loop iteration.
-    pub(super) fn note_interface_choice(&mut self, _now: Instant) {}
+    /// dsync#243 — every loop iteration: an UNPINNED node on a PC with more than one rig network
+    /// reads PTP where the OS's listing order put it (songs-snv: the LAN, whose switch port also
+    /// hears the grandmaster, not the Dante VLAN). It keeps running, but says so:
+    /// `/status.ptp_interface_alternatives`, a contract warning, and a WARN per change. A
+    /// `gm_allowlist` that names exactly one of the networks is a choice too. Looked at every
+    /// [`GM_FOLLOW_LOOK_EVERY`] (a card may come up later), at once after a join.
+    pub(super) fn note_interface_choice(&mut self, now: Instant) {
+        let joined = match self.ptp_liveness.joined_ip {
+            Some(ip) if self.ptp_liveness.pinned.is_none() => ip,
+            _ => {
+                self.ptp_liveness.choice_look = None;
+                self.publish_alternatives(None, Vec::new());
+                return;
+            }
+        };
+        if self.ptp_liveness.choice_look.is_some_and(|(at, ip)| {
+            ip == joined && now.saturating_duration_since(at) < GM_FOLLOW_LOOK_EVERY
+        }) {
+            return;
+        }
+        self.ptp_liveness.choice_look = Some((now, joined));
+        let nets = self
+            .ptp_liveness
+            .rig_nets_lookup
+            .unwrap_or(crate::rig_contract::local_rig_nets)();
+        let mut others = crate::net::other_networks(joined, &nets);
+        if !others.is_empty() && !self.gm_allowlist.is_unrestricted() {
+            let candidates: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = nets
+                .iter()
+                .map(|&(ip, prefix)| (ip, Some(crate::net::netmask_of(prefix))))
+                .collect();
+            if self.gm_allowlist.best_interface_matches(&candidates).len() == 1 {
+                others.clear();
+            }
+        }
+        self.publish_alternatives(Some(joined), others);
+    }
+
+    /// Publish what [`Self::note_interface_choice`] found, with one WARN per change.
+    fn publish_alternatives(&mut self, joined: Option<Ipv4Addr>, others: Vec<Ipv4Addr>) {
+        if self.ptp_liveness.alternatives == others {
+            return;
+        }
+        let names: Vec<String> = others.iter().map(Ipv4Addr::to_string).collect();
+        if let (Some(joined), false) = (joined, names.is_empty()) {
+            warn!(
+                "[NET] no PTP interface is set and this PC has more than one rig network: PTP is \
+                 read on {joined}, not on {} -- set system.interface to the Dante card (dsync#243)",
+                names.join(", ")
+            );
+        }
+        self.ptp_liveness.alternatives = others;
+        if let Ok(mut status) = self.status_shared.write() {
+            status.ptp_interface_alternatives = (!names.is_empty()).then_some(names);
+        }
+    }
 
     /// dsync#239 — the receive path moved while PTP flows: what is pending was stamped on the
     /// old path (another NIC, another latency), so a Sync from there is never paired with a
