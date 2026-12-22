@@ -22,7 +22,9 @@ fn both_linux_installers_put_dsync_in_the_dante_leg_slice_241() {
         ("install.sh", include_str!("../install.sh")),
         ("setup.sh", include_str!("../setup.sh")),
     ] {
-        let service = unit_section(script, "[Service]");
+        // A Windows checkout has CRLF line ends.
+        let script = script.replace("\r\n", "\n");
+        let service = unit_section(&script, "[Service]");
         assert!(
             service.iter().any(|l| l.starts_with("ExecStart=")),
             "{name}: not the dsync unit: {service:?}"
