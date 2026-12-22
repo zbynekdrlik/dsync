@@ -80,8 +80,8 @@ mod pi_window;
 mod pulled_word;
 
 pub use boot_fit::{
-    BootFit, BootFreqFit, BOOT_FIT_MAX_SIGMA_PPM, BOOT_FIT_WINDOW_S, BOOT_REFINE_MIN_PPM,
-    BOOT_REFINE_WINDOW_S, BOOT_RESEED_MIN_PPM,
+    BootFit, BootFreqFit, BOOT_FIT_MAX_SIGMA_PPM, BOOT_FIT_MAX_SPAN_S, BOOT_FIT_WINDOW_S,
+    BOOT_REFINE_MIN_PPM, BOOT_REFINE_WINDOW_S, BOOT_RESEED_MIN_PPM,
 };
 
 pub use excursion::{
@@ -834,6 +834,7 @@ impl PhaseLockCore {
             self.fit_last_us = None;
             self.fit_late_held = 0;
         }
+        let mut fit_held = false;
         let fit_e_us = fit_sample_ns.map(|sample| {
             let w = sample.wrapping_sub(self.anchor_ns.unwrap_or(anchor)) as f64 / 1_000.0;
             match self.fit_last_us {
@@ -842,6 +843,7 @@ impl PhaseLockCore {
                         && self.fit_late_held < LATE_WINDOW_MAX_HOLD =>
                 {
                     self.fit_late_held += 1;
+                    fit_held = true;
                     prev
                 }
                 _ => {
@@ -862,8 +864,10 @@ impl PhaseLockCore {
                 self.boot_last_e_us = None;
                 self.boot_late_held = 0;
             }
-            // dsync#136: a late window enters the open-loop phase at the previous window's `e`
-            // (it says nothing about the clock); the ∫ word dt stays exact.
+            // dsync#136: a late window says nothing about the clock: it is no point of the
+            // open-loop phase; the ∫ word dt stays exact. dsync#235: entered at the previous
+            // window's `e`, as before, it repeated that window's noise, and a long fit under
+            // heavy noise passed the gate several ppm off (its error up to 2.4 × its sigma, rms).
             let e_us = fit_e_us.unwrap_or(e_ns as f64 / 1_000.0);
             let e_fit = match self.boot_last_e_us {
                 Some(prev)
@@ -871,15 +875,16 @@ impl PhaseLockCore {
                         && self.boot_late_held < LATE_WINDOW_MAX_HOLD =>
                 {
                     self.boot_late_held += 1;
-                    prev
+                    None
                 }
                 _ => {
                     self.boot_late_held = 0;
                     self.boot_last_e_us = Some(e_us);
-                    e_us
+                    (!fit_held).then_some(e_us)
                 }
             };
-            self.boot_fit.observe(e_fit, dt_s, rate_servo_freq_ppm);
+            self.boot_fit
+                .observe_or_skip(e_fit, dt_s, rate_servo_freq_ppm);
         }
 
         if !ptp_locked {
@@ -1537,6 +1542,34 @@ mod tests {
             c.boot_reseed(),
             None,
             "never re-seeded on a ring with a re-anchor in it"
+        );
+    }
+
+    /// dsync#235: a late window (held up to `LATE_WINDOW_MAX_HOLD`) adds no point to the
+    /// acquisition fit, and the word it ran on still counts in the next point.
+    #[test]
+    fn a_late_window_is_no_point_of_the_acquisition_fit_235() {
+        let run = |with_late: bool| {
+            let mut c = PhaseLockCore::new();
+            let mut p = Plant::new(12.0, 1, 0.0);
+            for n in 0..(ANCHOR_CONFIRM_WINDOWS + 40) {
+                let word = -0.2 * n as f64;
+                let before = c.boot_fit_points();
+                let late = with_late && n > ANCHOR_CONFIRM_WINDOWS && n % 5 == 0;
+                let extra = if late { 400_000 } else { 0 };
+                c.on_window(D + p.e_ns.round() as i64 + extra, false, word, DT);
+                if late {
+                    assert_eq!(c.boot_fit_points(), before, "window {n}");
+                }
+                p.advance(word, DT);
+            }
+            c.boot_fit_line().expect("a line")
+        };
+        let (clean, late) = (run(false), run(true));
+        assert!(late.points + 7 <= clean.points, "{late:?}");
+        assert!(
+            (late.slope_ppm - clean.slope_ppm).abs() < 0.01,
+            "the late windows bent the fit: {late:?} against {clean:?}"
         );
     }
 

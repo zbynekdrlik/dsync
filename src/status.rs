@@ -605,7 +605,8 @@ pub struct SyncStatus {
     // The first engagement's frequency (dsync#146) — additive.
     // ========================================================================
     /// dsync#146: the frequency (ppm) the phase lock's FIRST engagement started on when the
-    /// acquisition measured it (the open-loop phase over up to 20 s, standard error ≤ 1 ppm);
+    /// acquisition measured it (the open-loop phase over 20 s, up to 60 s
+    /// while the fit is refused, dsync#235; standard error ≤ 1 ppm);
     /// `null` when it started on the rate servo's word, and in a pre-1.23 blob.
     #[serde(default)]
     pub ptp_phase_engaged_on_ppm: Option<f64>,
