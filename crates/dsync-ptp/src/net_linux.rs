@@ -16,7 +16,7 @@ use crate::net::{self, PinnedLookup};
 use crate::network::{PtpNetwork, RejoinOutcome, TrustedPtp};
 use crate::ptp::{PTP_EVENT_PORT, PTP_GENERAL_PORT};
 use anyhow::Result;
-use log::{info, warn};
+use log::info;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::SystemTime;
@@ -34,7 +34,9 @@ pub trait PtpSocketFactory {
     fn lookup_pinned(&mut self, name: &str) -> PinnedLookup;
     /// dsync#235: send the PTP group's IGMP report on the interface that carries `ip`
     /// (`net::report_membership`).
-    fn report(&mut self, ip: Ipv4Addr) -> Result<()>;
+    fn report(&mut self, ip: Ipv4Addr) {
+        net::report_membership(ip);
+    }
 }
 
 /// The production factory: the default-interface resolver and the kernel-timestamped multicast
@@ -57,10 +59,6 @@ impl PtpSocketFactory for KernelSockets {
     fn lookup_pinned(&mut self, name: &str) -> PinnedLookup {
         net::pinned_interface(name)
     }
-
-    fn report(&mut self, ip: Ipv4Addr) -> Result<()> {
-        net::report_membership(ip)
-    }
 }
 
 /// The event (319) and general (320) sockets of one join, and the interface they joined on.
@@ -71,10 +69,13 @@ struct Joined {
     ip: Ipv4Addr,
 }
 
-/// Open the event and the general socket on `ip`. Either failing drops both.
+/// Open the event and the general socket on `ip`. Either failing drops both. Every open (the
+/// startup's, a re-join's) also sends the group's report: the kernel sends none while a second
+/// program holds the group (dsync#235).
 fn open_pair<F: PtpSocketFactory>(factory: &mut F, iface: String, ip: Ipv4Addr) -> Result<Joined> {
     let event = factory.open(PTP_EVENT_PORT, ip)?;
     let general = factory.open(PTP_GENERAL_PORT, ip)?;
+    factory.report(ip);
     Ok(Joined {
         event,
         general,
@@ -203,7 +204,8 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
         // is also sent by ourselves.
         let ip = joined.ip;
         net::refresh_group(&[&joined.event, &joined.general], ip)?;
-        self.factory.report(ip)
+        self.factory.report(ip);
+        Ok(())
     }
 
     fn rejoin(&mut self, trusted: TrustedPtp) -> Result<RejoinOutcome> {
@@ -265,10 +267,6 @@ impl<F: PtpSocketFactory> UdpPtpNetwork<F> {
             "Joined Multicast Groups on {} ({}) - Kernel timestamping (rejoin)",
             iface, ip
         );
-        // dsync#235: the join sends no report while a second program holds the group.
-        if let Err(e) = self.factory.report(ip) {
-            warn!("[NET] {e:#}");
-        }
         let changed = self.last_join.0 != iface || self.last_join.1 != ip;
         self.joined = Some(joined);
         self.last_join = (iface.clone(), ip);
@@ -321,18 +319,13 @@ mod tests {
         free_at_open: Vec<bool>,
         /// dsync#131: what each pinned interface name is now (absent = missing).
         pinned: HashMap<String, PinnedLookup>,
-        /// dsync#235: the address of every IGMP report sent, and whether sending one fails.
+        /// dsync#235: the address of every IGMP report sent.
         reports: Vec<Ipv4Addr>,
-        fail_report: bool,
     }
 
     impl PtpSocketFactory for ScriptedSockets {
-        fn report(&mut self, ip: Ipv4Addr) -> Result<()> {
+        fn report(&mut self, ip: Ipv4Addr) {
             self.reports.push(ip);
-            if self.fail_report {
-                return Err(anyhow!("Network is unreachable"));
-            }
-            Ok(())
         }
 
         fn resolve_interface(&mut self) -> Result<(String, Ipv4Addr)> {
@@ -424,24 +417,21 @@ mod tests {
     }
 
     /// dsync#235: a second program in the group keeps the kernel's count above 0, so our own
-    /// leave and join send no report. The refresh and the re-join each send one themselves.
+    /// leave and join send no report. The startup join, the refresh and the re-join each send
+    /// one themselves.
     #[test]
-    fn a_refresh_and_a_rejoin_send_the_groups_report_themselves_235() {
+    fn every_join_and_refresh_sends_the_groups_report_itself_235() {
         let mut net = joined(ScriptedSockets::default());
+        let started_on = net.last_join.1;
+        assert_eq!(net.factory.reports, [started_on]);
+
         net.joined.as_mut().expect("joined").ip = Ipv4Addr::LOCALHOST;
         net.refresh_membership().expect("the refresh");
-        assert_eq!(net.factory.reports, [Ipv4Addr::LOCALHOST]);
+        assert_eq!(net.factory.reports, [started_on, Ipv4Addr::LOCALHOST]);
 
         net.factory.interfaces = VecDeque::from([Ok(("eth1".to_string(), ETH1))]);
         net.rejoin(TrustedPtp::Silent).expect("the re-join");
-        assert_eq!(net.factory.reports, [Ipv4Addr::LOCALHOST, ETH1]);
-
-        // A report that fails: the refresh says so (tried again in 5 s), the re-join stands.
-        net.factory.fail_report = true;
-        net.joined.as_mut().expect("joined").ip = Ipv4Addr::LOCALHOST;
-        assert!(net.refresh_membership().is_err());
-        net.factory.interfaces = VecDeque::from([Ok(("eth1".to_string(), ETH1))]);
-        assert!(net.rejoin(TrustedPtp::Silent).is_ok());
+        assert_eq!(net.factory.reports, [started_on, Ipv4Addr::LOCALHOST, ETH1]);
     }
 
     #[test]

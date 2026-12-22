@@ -129,6 +129,8 @@ impl WinsockPtpNetwork {
             "Winsock PTP network initialized on {} (ports 319, 320)",
             interface_ip
         );
+        // dsync#235: the join sends no report while a second program holds the group.
+        crate::net::report_membership(interface_ip);
 
         Ok(WinsockPtpNetwork {
             socket_319,
@@ -628,7 +630,8 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
             }
         }
         // A second program in the group holds the kernel's report back: send it ourselves.
-        crate::net::report_membership(self.interface_ip)
+        crate::net::report_membership(self.interface_ip);
+        Ok(())
     }
 
     /// dsync#112 — the same socket re-create as the startup: on the interface that carries the
@@ -675,9 +678,7 @@ impl crate::traits::PtpNetwork for WinsockPtpNetwork {
             iface, ip
         );
         // dsync#235: the join sends no report while a second program holds the group.
-        if let Err(e) = crate::net::report_membership(ip) {
-            log::warn!("[NET] {e:#}");
-        }
+        crate::net::report_membership(ip);
         Ok(crate::traits::RejoinOutcome {
             iface,
             ip,

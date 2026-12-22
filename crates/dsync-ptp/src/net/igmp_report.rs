@@ -10,7 +10,6 @@
 //! not, and keeps the plain leave and join; one privileged reporter on the interface is enough.
 
 use super::PTP_GROUP;
-use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -41,16 +40,20 @@ pub fn membership_report(group: Ipv4Addr) -> [u8; 16] {
     m
 }
 
-/// Send the PTP group's report on the interface that carries `interface_ip`.
-pub fn send_report(interface_ip: Ipv4Addr) -> std::io::Result<()> {
-    let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(2)))?;
+/// The raw IGMP socket: the one step that needs root / administrator.
+fn raw_igmp_socket() -> std::io::Result<Socket> {
+    Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(2)))
+}
+
+/// Send the PTP group's report through `socket` on the interface that carries `interface_ip`.
+fn send_report(socket: &Socket, interface_ip: Ipv4Addr) -> std::io::Result<()> {
     socket.bind(&SocketAddrV4::new(interface_ip, 0).into())?;
     socket.set_multicast_if_v4(&interface_ip)?;
     socket.set_multicast_ttl_v4(1)?;
     // Internetwork Control, as the kernel marks its own IGMP (Windows sets no TOS here).
     #[cfg(unix)]
     socket.set_tos(0xc0)?;
-    set_router_alert(&socket)?;
+    set_router_alert(socket)?;
     let to = SocketAddrV4::new(IGMPV3_ROUTERS, 0);
     socket.send_to(&membership_report(PTP_GROUP), &to.into())?;
     Ok(())
@@ -89,23 +92,75 @@ fn set_router_alert(socket: &Socket) -> std::io::Result<()> {
     }
 }
 
-/// [`send_report`] after a refresh or a re-join. A program without the right to a raw socket goes
-/// on without it (told once per process); any other failure is the caller's.
-pub fn report_membership(interface_ip: Ipv4Addr) -> Result<()> {
-    static TOLD: AtomicBool = AtomicBool::new(false);
-    tolerate_unprivileged(send_report(interface_ip), &TOLD)
-        .with_context(|| format!("the IGMP report for {PTP_GROUP} on {interface_ip}"))
+/// Send the PTP group's report after a join, a refresh or a re-join, best effort: the membership
+/// itself is made, so a failure here must not make the caller leave and join again (its 5 s retry
+/// would cost a healthy box a Sync each time). The next refresh sends the next report.
+pub fn report_membership(interface_ip: Ipv4Addr) {
+    static LOG: ReportLog = ReportLog::new();
+    let outcome = match raw_igmp_socket() {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Outcome::NoRight,
+        Err(e) => Outcome::Failed(e),
+        Ok(socket) => match send_report(&socket, interface_ip) {
+            Ok(()) => Outcome::Sent,
+            // A firewall that drops the packet also answers "permission denied": a failure.
+            Err(e) => Outcome::Failed(e),
+        },
+    };
+    match LOG.level(&outcome) {
+        Some(level) => log::log!(
+            level,
+            "[NET] the PTP group's IGMP report on {interface_ip}: {outcome}"
+        ),
+        None => log::debug!("[NET] the PTP group's IGMP report on {interface_ip}: {outcome}"),
+    }
 }
 
-fn tolerate_unprivileged(sent: std::io::Result<()>, told: &AtomicBool) -> std::io::Result<()> {
-    match sent {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            if !told.swap(true, Ordering::Relaxed) {
-                log::info!("[NET] no right to send the PTP group's IGMP report ({e}): a second program in the group on this interface can hold back the membership refresh, unless one of them runs as root / administrator (the dsync service does)");
-            }
-            Ok(())
+enum Outcome {
+    Sent,
+    /// No right to a raw socket: an ordinary application, not the service.
+    NoRight,
+    Failed(std::io::Error),
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::Sent => write!(f, "sent"),
+            Outcome::NoRight => write!(
+                f,
+                "not sent, no right to a raw socket: while a second program holds the group here, \
+                 one of them has to run as root / administrator (the dsync service does)"
+            ),
+            Outcome::Failed(e) => write!(f, "not sent: {e} (tried again at the next refresh)"),
         }
-        other => other,
+    }
+}
+
+/// What is said once: the missing right (INFO), the first failure of a streak (WARN) and its end.
+struct ReportLog {
+    no_right_told: AtomicBool,
+    failing: AtomicBool,
+}
+
+impl ReportLog {
+    const fn new() -> Self {
+        ReportLog {
+            no_right_told: AtomicBool::new(false),
+            failing: AtomicBool::new(false),
+        }
+    }
+
+    /// The level to say `outcome` at, `None` when it was already said.
+    fn level(&self, outcome: &Outcome) -> Option<log::Level> {
+        let first = |told: &AtomicBool| !told.swap(true, Ordering::Relaxed);
+        match outcome {
+            Outcome::NoRight => first(&self.no_right_told).then_some(log::Level::Info),
+            Outcome::Failed(_) => first(&self.failing).then_some(log::Level::Warn),
+            Outcome::Sent => self
+                .failing
+                .swap(false, Ordering::Relaxed)
+                .then_some(log::Level::Info),
+        }
     }
 }
 
@@ -122,28 +177,28 @@ mod tests {
         );
     }
 
-    /// The real socket calls: on Windows the CI runner is an administrator, so the send itself
-    /// must work; an unprivileged Linux run stops at the raw socket, which is tolerated.
+    /// The real socket calls, on Windows only: its CI runner is an administrator. Unprivileged
+    /// Linux stops at the raw socket, so there the send is proven by hand in a network namespace
+    /// (`.claude/rules/ptp-liveness-rejoin.md`), not by a test.
+    #[cfg(windows)]
     #[test]
-    fn the_report_goes_out_through_a_real_socket_235() {
-        #[cfg(windows)]
-        {
-            let (_, ip) = crate::net::get_default_interface().expect("an interface");
-            send_report(ip).expect("an administrator sends the report");
-        }
-        #[cfg(not(windows))]
-        report_membership(Ipv4Addr::LOCALHOST).expect("sent, or no right to a raw socket");
+    fn an_administrator_sends_the_report_235() {
+        let (_, ip) = crate::net::get_default_interface().expect("an interface");
+        let socket = raw_igmp_socket().expect("an administrator opens a raw socket");
+        send_report(&socket, ip).expect("sent");
     }
 
     #[test]
-    fn no_right_to_a_raw_socket_is_no_failure_and_told_once_235() {
-        let told = AtomicBool::new(false);
-        let denied = || Err(std::io::Error::from(ErrorKind::PermissionDenied));
-        assert!(tolerate_unprivileged(denied(), &told).is_ok());
-        assert!(told.load(Ordering::Relaxed));
-        assert!(tolerate_unprivileged(denied(), &told).is_ok());
-        let down = Err(std::io::Error::from(ErrorKind::NetworkUnreachable));
-        assert!(tolerate_unprivileged(down, &told).is_err());
-        assert!(tolerate_unprivileged(Ok(()), &told).is_ok());
+    fn a_missing_right_is_told_once_and_a_failure_once_per_streak_235() {
+        use log::Level::{Info, Warn};
+        let log = ReportLog::new();
+        let failed = || Outcome::Failed(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(log.level(&Outcome::Sent), None);
+        assert_eq!(log.level(&Outcome::NoRight), Some(Info));
+        assert_eq!(log.level(&Outcome::NoRight), None);
+        assert_eq!(log.level(&failed()), Some(Warn), "a firewall's refusal");
+        assert_eq!(log.level(&failed()), None);
+        assert_eq!(log.level(&Outcome::Sent), Some(Info), "it works again");
+        assert_eq!(log.level(&failed()), Some(Warn));
     }
 }

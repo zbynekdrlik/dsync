@@ -355,6 +355,8 @@ fn open_ptp_capture(device: Device, iface_ip: Ipv4Addr) -> Result<PtpCapture> {
         "udp and dst host 224.0.1.129 and (dst port 319 or dst port 320)",
     );
     let capture = open_hiprec_capture(&device, &ptp_filter)?;
+    // dsync#235: the join sends no report while a second program holds the group.
+    crate::net::report_membership(iface_ip);
 
     Ok(PtpCapture {
         capture,
@@ -574,7 +576,8 @@ impl crate::network::PtpNetwork for NpcapPtpNetwork {
         // dsync#235: the one socket holding the membership leaves and joins again, and the
         // report is also sent by ourselves (a second program in the group holds the kernel's).
         crate::net::refresh_group(&[&open.igmp_sock], open.iface_ip)?;
-        crate::net::report_membership(open.iface_ip)
+        crate::net::report_membership(open.iface_ip);
+        Ok(())
     }
 
     /// dsync#112 — re-open the capture after a NIC swap (a dead handle keeps failing with
@@ -651,10 +654,6 @@ impl NpcapPtpNetwork {
         let open = open_ptp_capture(device, ip)?;
         let (iface, ip) = (open.device_name.clone(), open.iface_ip);
         info!("Npcap PTP capture re-opened on {} ({}) (rejoin)", iface, ip);
-        // dsync#235: the join sends no report while a second program holds the group.
-        if let Err(e) = crate::net::report_membership(ip) {
-            warn!("[NET] {e:#}");
-        }
         // dsync#206: the first open of an unopened start is not a change of interface.
         let changed =
             !self.last_join.0.is_empty() && (self.last_join.0 != iface || self.last_join.1 != ip);

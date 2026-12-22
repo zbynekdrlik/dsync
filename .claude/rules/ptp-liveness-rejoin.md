@@ -150,7 +150,7 @@ offset `D` from its own NTP-stepped wall: 29.9.2026, −19.8 ms, every box stepp
   the port between the two, so a Sync can be lost about once a minute (not measured on a real
   switch). That is far cheaper than the 10 s outage every 260 s.
 - **Limit:** another socket on the same host and interface holding the group keeps it joined
-  through the drop, so no report is sent. The service on `eno1` and dlisten on `eno1.70` are
+  through the drop, so the kernel sends no report (since v1.35.29 we send it: last section). The service on `eno1` and dlisten on `eno1.70` are
   separate interfaces. The real fix is a querier on the switch path.
 - Test: `net::tests::a_refresh_leaves_every_socket_joined_and_receiving_235` on real multicast
   sockets on `lo` (a second plain join fails = still a member; a datagram to the group arrives).
@@ -202,11 +202,15 @@ it goes 0 to 1. With another holder on the interface (an app's in-process follow
 service) our leave + join, in the 60 s refresh AND in the re-join, sends nothing: without a querier
 the switch ages the port out after 260 s and no re-join brings PTP back (besiedka 22.12.2026:
 8 min 40 s without PTP). So `net::report_membership` (`net/igmp_report.rs`) sends the IGMPv3 report
-itself after every refresh and re-join, on all three receive paths.
+itself after every join, refresh and re-join, on all three receive paths.
 
 - It needs a raw socket (root / administrator). The service has it; an unprivileged app goes on
-  without (one INFO line). One privileged reporter per interface serves every program on it. Two
+  without (one INFO line). Any other failure (a firewall that drops the send answers EPERM, the
+  same kind as the missing right) is one WARN per streak and never fails the refresh: its 5 s retry
+  would leave and join 12 times as often. One privileged reporter per interface serves every program on it. Two
   unprivileged followers with no service there still defeat each other.
+- Always IGMPv3, the kernel's default without a querier. With a v2 querier the queries refresh the
+  port anyway; a v2-only snooping switch without a querier is not covered.
 - A third socket's source filter cannot force a report: the interface filter is the union of all
   holders, so nothing changes.
 - Proof without a switch: `sudo unshare -n`, a veth pair, `AF_PACKET` on the far end, a second

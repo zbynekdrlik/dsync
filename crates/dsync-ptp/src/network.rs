@@ -74,7 +74,7 @@ pub trait PtpNetwork {
     /// after 260 s). Called every [`crate::ptp_rejoin::MEMBERSHIP_REFRESH_EVERY`] while PTP flows;
     /// never touches the clock. No open path: `Ok(())`, nothing to refresh. When another socket on
     /// the host holds the group on the same interface, the kernel sends no report (the group never
-    /// leaves): only a querier helps then.
+    /// leaves), so the backend sends the IGMP report itself (`net::report_membership`).
     fn refresh_membership(&mut self) -> Result<()>;
 
     /// dsync#239 — open the PTP receive path again on the interface that carries `ip` (an
