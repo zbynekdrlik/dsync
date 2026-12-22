@@ -1312,3 +1312,104 @@ fn the_offline_edge_forgets_the_followed_grandmaster_239() {
     c.on_ptp_offline_edge();
     assert_eq!(c.followed_gm_ip, None);
 }
+
+/// dsync#243 — SNV's grandmaster also sends from its LAN port.
+const SNV_GM_LAN: Ipv4Addr = Ipv4Addr::new(10, 77, 9, 10);
+
+#[test]
+fn a_grandmaster_on_the_joined_lan_is_never_called_off_the_subnet_243() {
+    let mut net = MockPtpNetwork::new();
+    net.expect_rejoin_at().times(0);
+    let (mut c, _st) = songs_snv(net);
+    // The prefix was not known at the join; the listing knows it now.
+    c.ptp_liveness.joined_subnet = None;
+    c.followed_gm_ip = Some(SNV_GM_LAN);
+    c.maybe_follow_gm_subnet(c.last_ptp_packet);
+    assert_eq!(
+        c.ptp_liveness.gm_follow_none_warned, None,
+        "10.77.9.10 is on 10.77.9.26/23"
+    );
+}
+
+/// The published alternatives after one look of `c`.
+fn alternatives(c: &mut TestController, st: &Arc<RwLock<SyncStatus>>) -> Option<Vec<String>> {
+    c.ptp_liveness.choice_look = None;
+    c.note_interface_choice(c.last_ptp_packet);
+    st.read()
+        .expect("status")
+        .ptp_interface_alternatives
+        .clone()
+}
+
+#[test]
+fn an_unpinned_node_with_two_rig_networks_names_the_other_one_243() {
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
+    assert_eq!(
+        alternatives(&mut c, &st),
+        Some(vec!["10.77.7.26".to_string()])
+    );
+    // It names what PTP is NOT read on, also after a move to the Dante card.
+    c.note_rejoined(&dante_outcome(), 0);
+    assert_eq!(
+        alternatives(&mut c, &st),
+        Some(vec!["10.77.9.26".to_string()])
+    );
+    // Not joined: nothing was chosen.
+    c.note_ptp_not_open("no Npcap device");
+    assert_eq!(alternatives(&mut c, &st), None);
+}
+
+#[test]
+fn a_set_interface_leaves_no_choice_open_243() {
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
+    assert!(alternatives(&mut c, &st).is_some());
+    c.set_ptp_interface(
+        Some("Ethernet".to_string()),
+        "\\Device\\NPF_{LAN}",
+        SONGS_LAN,
+    );
+    assert_eq!(alternatives(&mut c, &st), None);
+}
+
+#[test]
+fn an_allowlist_that_names_one_network_is_a_choice_243() {
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(songs_snv_nets);
+    c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.7.0/24".to_string()]);
+    assert_eq!(alternatives(&mut c, &st), None);
+    // One that covers both networks leaves it to the OS's order.
+    c.gm_allowlist = crate::gm_filter::GmAllowlist::parse(&["10.77.0.0/16".to_string()]);
+    assert_eq!(
+        alternatives(&mut c, &st),
+        Some(vec!["10.77.7.26".to_string()])
+    );
+}
+
+#[test]
+fn one_rig_network_is_no_choice_243() {
+    let (mut c, st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(|| vec![(SONGS_LAN, 23)]);
+    assert_eq!(alternatives(&mut c, &st), None);
+    // A second address on the same network is the same network.
+    c.ptp_liveness.rig_nets_lookup =
+        Some(|| vec![(SONGS_LAN, 23), (Ipv4Addr::new(10, 77, 8, 44), 23)]);
+    assert_eq!(alternatives(&mut c, &st), None);
+}
+
+#[test]
+fn the_networks_are_listed_at_most_every_thirty_seconds_243() {
+    static LOOKS: AtomicU32 = AtomicU32::new(0);
+    fn counted() -> Vec<(Ipv4Addr, u8)> {
+        LOOKS.fetch_add(1, Ordering::SeqCst);
+        songs_snv_nets()
+    }
+    let (mut c, _st) = songs_snv(MockPtpNetwork::new());
+    c.ptp_liveness.rig_nets_lookup = Some(counted);
+    let t0 = Instant::now();
+    for s in 0..=60 {
+        c.note_interface_choice(t0 + Duration::from_secs(s));
+    }
+    assert_eq!(LOOKS.load(Ordering::SeqCst), 3, "at 0, 30 and 60 s");
+}

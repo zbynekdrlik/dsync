@@ -84,6 +84,11 @@ pub(super) struct PtpLiveness {
     /// dsync#239: how the local addresses are listed; `None` = the OS
     /// (`net::local_ipv4_nets`). A test sets its own.
     pub(super) nets_lookup: Option<NetsLookup>,
+    /// dsync#243: the last look at which rig networks this PC has (an unpinned node).
+    pub(super) choice_look: Option<Instant>,
+    /// dsync#243: how the rig addresses are listed (no container, VPN or link-local one); `None`
+    /// = the OS (`rig_contract::local_rig_nets`). A test sets its own.
+    pub(super) rig_nets_lookup: Option<NetsLookup>,
 }
 
 /// dsync#239 — a NIC a move heard nothing on: not tried again before `until`.
@@ -567,6 +572,9 @@ where
             ),
         }
     }
+
+    /// dsync#243 — every loop iteration.
+    pub(super) fn note_interface_choice(&mut self, _now: Instant) {}
 
     /// dsync#239 — the receive path moved while PTP flows: what is pending was stamped on the
     /// old path (another NIC, another latency), so a Sync from there is never paired with a

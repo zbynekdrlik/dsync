@@ -313,3 +313,33 @@ mod tests {
         assert_eq!(ipv4_prefix_of(ip("203.0.113.254")), None);
     }
 }
+
+/// dsync#243 — the OS's own prefix is the reference: if-addrs 0.10 read 10.77.9.26/23 as /32 on
+/// Windows (it compared one bit too many), so a PC on a /23 LAN saw its grandmaster off-subnet.
+#[cfg(all(test, windows))]
+mod windows_prefix_tests {
+    use super::local_ipv4_nets;
+
+    #[test]
+    fn every_listed_prefix_is_the_one_windows_reports_243() {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | \
+                 ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+            ])
+            .output()
+            .expect("powershell runs");
+        let os = String::from_utf8_lossy(&out.stdout).into_owned();
+        let nets = local_ipv4_nets();
+        assert!(!nets.is_empty(), "this PC has an IPv4 address");
+        for (ip, prefix) in nets {
+            let want = format!("{ip}/{prefix}");
+            assert!(
+                os.lines().any(|l| l.trim() == want),
+                "{want} is not what Windows reports:\n{os}"
+            );
+        }
+    }
+}

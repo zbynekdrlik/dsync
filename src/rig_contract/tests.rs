@@ -469,3 +469,17 @@ fn the_rtc_view_is_in_the_envelope_only_when_there_is_one_237() {
         "the RTC never changes the health (an unlocked default status)"
     );
 }
+
+/// dsync#243 — songs-snv 22.12.2026: PTP read over the LAN, the Dante card unused, health ok.
+#[test]
+fn an_unset_interface_on_a_pc_with_two_rig_networks_is_a_warning_243() {
+    let mut s = healthy();
+    s.ptp_interface_ip = Some("10.77.9.26".to_string());
+    s.ptp_interface_alternatives = Some(vec!["10.77.7.26".to_string()]);
+    let (h, p) = judge(&s, LoopState::Running);
+    assert_eq!(h, Health::Warn);
+    assert_eq!(p.len(), 1, "{p:?}");
+    for part in ["10.77.9.26", "10.77.7.26", "system.interface"] {
+        assert!(p[0].contains(part), "{part} in {:?}", p[0]);
+    }
+}
