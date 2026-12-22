@@ -573,6 +573,14 @@ pub struct SyncStatus {
     #[serde(default)]
     pub gm_on_pinned_subnet: Option<bool>,
 
+    /// dsync#243: no interface is set (`system.interface` / `--interface`) although this PC has
+    /// more than one network, so the OS's listing order chose where PTP is read: the IPv4
+    /// addresses it could be read on instead of `ptp_interface_ip`. `null` when an interface is
+    /// set, when `gm_allowlist` names exactly the joined network, when there is no other one,
+    /// until joined, and in a pre-1.35.30 blob.
+    #[serde(default)]
+    pub ptp_interface_alternatives: Option<Vec<String>>,
+
     /// dsync#116: where the running configuration came from — `loaded_from` = `"file"`
     /// (`config.json`), `"last-good"` (it did not load; the copy of the last good load runs) or
     /// `"defaults"` (neither loaded) — and why `config.json` was not used. Anything but `"file"`
@@ -796,6 +804,7 @@ impl Default for SyncStatus {
             interfaces_configured: None,
             ptp_interface_name: None,
             gm_on_pinned_subnet: None,
+            ptp_interface_alternatives: None,
             ptp_interface: None,
             ptp_interface_ip: None,
             config_state: None,

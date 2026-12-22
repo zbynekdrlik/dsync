@@ -14,7 +14,8 @@ paths:
   JSON + `app`, `run_id`, `health`, `problems`, `contract`, `machine`, `state`, `switchable`;
   `PUT /api/state` 400; every other `/api/` path 404 (dsync has no settings on the Map).
 - **Nothing contract-related runs on the sync loop.** The envelope, the health judgement, the
-  identity file read and the interface list run on the `http-status-conn` thread per request.
+  identity file read and the interface list run on the `http-status-conn` thread per request. The controller's own look
+  at this PC's networks (#243) lists them on a short `rig-nets` thread.
   The status lock is held only for the snapshot clone.
 - **`health` is dsync's own judgement**, from fields dsync already decides (`clock_alarm`,
   `is_locked`, `ntp_failed`, …) plus the loop heartbeat (`LoopHeartbeat::age_once_beaten`,

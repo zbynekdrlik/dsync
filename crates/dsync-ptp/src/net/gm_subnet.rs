@@ -39,14 +39,15 @@ pub fn ipv4_prefix_of(ip: Ipv4Addr) -> Option<u8> {
         }
     };
     ifaces.iter().find_map(|iface| match &iface.addr {
-        if_addrs::IfAddr::V4(v4) if v4.ip == ip => Some(prefix_len(v4.netmask)),
+        if_addrs::IfAddr::V4(v4) if v4.ip == ip => Some(v4.prefixlen),
         _ => None,
     })
 }
 
-/// The prefix length of a netmask (its leading one bits).
-pub fn prefix_len(netmask: Ipv4Addr) -> u8 {
-    u32::from(netmask).leading_ones() as u8
+/// The netmask of a prefix length (one above 32 is treated as 32).
+pub fn netmask_of(prefix: u8) -> Ipv4Addr {
+    let host_bits = 32 - u32::from(prefix.min(32));
+    Ipv4Addr::from(u32::MAX.checked_shl(host_bits).unwrap_or(0))
 }
 
 /// What the joined NIC looks like for the check: its address and prefix.
@@ -119,9 +120,7 @@ pub fn local_ipv4_nets() -> Vec<(Ipv4Addr, u8)> {
         Ok(ifaces) => ifaces
             .iter()
             .filter_map(|iface| match &iface.addr {
-                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => {
-                    Some((v4.ip, prefix_len(v4.netmask)))
-                }
+                if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() => Some((v4.ip, v4.prefixlen)),
                 _ => None,
             })
             .collect(),
@@ -160,6 +159,22 @@ pub fn nic_for_gm(gm: Ipv4Addr, joined: Ipv4Addr, nics: &[(Ipv4Addr, u8)]) -> Op
     best.map(|(ip, _)| ip)
 }
 
+/// dsync#243 — the addresses in `nics` PTP could be read on instead of `joined`: those on another
+/// network than `joined`'s, each network once (its first address). `joined` need not be listed
+/// (a virtual card, or one that lost its link).
+pub fn other_networks(joined: JoinedSubnet, nics: &[(Ipv4Addr, u8)]) -> Vec<Ipv4Addr> {
+    let mut seen: Vec<(Ipv4Addr, u8)> = vec![(joined.ip, joined.prefix)];
+    for &(ip, prefix) in nics {
+        if !seen
+            .iter()
+            .any(|&(s, p)| on_subnet(s, p, ip) || on_subnet(ip, prefix, s))
+        {
+            seen.push((ip, prefix));
+        }
+    }
+    seen.into_iter().skip(1).map(|(ip, _)| ip).collect()
+}
+
 /// The WARN text (one place, so the log line and its test agree).
 pub fn describe_off(iface: &str, joined: JoinedSubnet, gm: Ipv4Addr) -> String {
     format!(
@@ -196,9 +211,9 @@ mod tests {
         assert!(on_subnet(ip("10.0.0.1"), 32, ip("10.0.0.1")));
         assert!(!on_subnet(ip("10.0.0.1"), 32, ip("10.0.0.2")));
         assert!(!on_subnet(ip("10.0.0.1"), 40, ip("10.0.0.2")));
-        assert_eq!(prefix_len(ip("255.255.254.0")), 23);
-        assert_eq!(prefix_len(ip("255.255.255.255")), 32);
-        assert_eq!(prefix_len(ip("0.0.0.0")), 0);
+        assert_eq!(netmask_of(23), ip("255.255.254.0"));
+        assert_eq!(netmask_of(32), ip("255.255.255.255"));
+        assert_eq!(netmask_of(0), ip("0.0.0.0"));
     }
 
     #[test]
@@ -311,5 +326,35 @@ mod tests {
     fn the_loopback_prefix_is_read_from_the_host_226() {
         assert_eq!(ipv4_prefix_of(Ipv4Addr::LOCALHOST), Some(8));
         assert_eq!(ipv4_prefix_of(ip("203.0.113.254")), None);
+    }
+}
+
+/// dsync#243 — the OS's own prefix is the reference: if-addrs 0.10 read 10.77.9.26/23 as /32 on
+/// Windows (it compared one bit too many), so a PC on a /23 LAN saw its grandmaster off-subnet.
+#[cfg(all(test, windows))]
+mod windows_prefix_tests {
+    use super::local_ipv4_nets;
+
+    #[test]
+    fn every_listed_prefix_is_the_one_windows_reports_243() {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | \
+                 ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+            ])
+            .output()
+            .expect("powershell runs");
+        let os = String::from_utf8_lossy(&out.stdout).into_owned();
+        let nets = local_ipv4_nets();
+        assert!(!nets.is_empty(), "this PC has an IPv4 address");
+        for (ip, prefix) in nets {
+            let want = format!("{ip}/{prefix}");
+            assert!(
+                os.lines().any(|l| l.trim() == want),
+                "{want} is not what Windows reports:\n{os}"
+            );
+        }
     }
 }

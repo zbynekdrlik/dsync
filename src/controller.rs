@@ -2202,6 +2202,8 @@ where
         self.check_gm_subnet(Instant::now());
         // dsync#239: an unpinned node follows its grandmaster's subnet.
         self.maybe_follow_gm_subnet(Instant::now());
+        // dsync#243: and says so when nobody chose its interface.
+        self.note_interface_choice(Instant::now());
 
         // #88: apply a coordinated date step the moment its instant arrives, and follow the
         // master's announce. Every iteration (1 ms / 50 µs), BEFORE the packet early-returns, so a
