@@ -1751,7 +1751,7 @@ fn a_usb_cards_first_window_leaves_a_rest_the_pull_retires_246() {
         eprintln!("seed {seed}: {first} ns at the re-anchor, {e} ns after 120 s");
         assert!(core.model().locked, "seed {seed}: {:?}", core.model());
         assert!(first.abs() <= 1_000_000, "seed {seed}: {first} ns");
-        assert!(e.abs() <= 100_000, "seed {seed}: {e} ns after 120 s");
+        assert!(e.abs() <= LOCK_BOUND_NS, "seed {seed}: {e} ns after 120 s");
     }
 }
 

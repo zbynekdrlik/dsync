@@ -165,6 +165,14 @@ arithmetic bit-for-bit. `MonoNs` lets the follower and its simulations run witho
   (stderr). Read those before theorising about jitter: the fit was right, it just never fired.
 - `epoch` counts time-base changes (`Rebased`). `reanchors` counts every discontinuity
   (`Rebased` + `Realigned`). A consumer re-syncs on either.
+- **A new grandmaster's base is taken on its first full window (#246, v1.35.31).** Dante sends 4
+  Syncs/s: 0.76 s to the first window, 1.02 s per window after it. The re-anchor used to wait for
+  the settled delay floor (3 windows = 2.8 s), and the refused windows (`error_ns: None`) read as
+  `lock gate: Disengaged`. Now the follower takes the first window and asks once more on the
+  settled floor (`rebase_unconfirmed`): ≤ 1 ms goes along the pull, more is a second counted
+  re-anchor. Fewer than 4 Syncs is not safe: candidates flip for ~0.6 s in a real election. A
+  time jump under the SAME id still waits (its first window can mix two bases), and so does the
+  service, whose re-anchor moves the fleet date.
 - Holdover: no allowed time message for `REJOIN_AFTER` (10 s). The follower then holds the
   integrator, drops the measurement and clears the gate. The re-join follows `ptp_rejoin`'s
   schedule.
