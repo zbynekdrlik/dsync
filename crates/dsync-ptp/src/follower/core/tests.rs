@@ -1771,3 +1771,49 @@ fn a_time_jump_under_the_same_grandmaster_still_waits_for_the_settled_floor_246(
     assert!(syncs > 2 * WINDOW_SAMPLES, "after {syncs} Syncs");
     assert!(world.error_ns(&core).unwrap().abs() <= SETTLED_BOUND_NS);
 }
+
+/// A handover on the SAME time base whose first window came 1.5 ms late: that is delay, no new
+/// base, so nothing steps.
+#[test]
+fn a_late_first_window_of_a_continued_base_never_steps_246() {
+    let mut world = World::new(0x5eed_5246, 5_000.0);
+    let mut core = settled_then_another_base_246(&mut world);
+    world.gm_base -= 5_985_961_936_321;
+    world.late_ns = 1_500_000;
+    world.late = (1..=WINDOW_SAMPLES as u16)
+        .map(|n| world.seq.wrapping_add(n))
+        .collect();
+    for _ in 0..(10 * WINDOW_SAMPLES) {
+        world.tick(&mut [&mut core]);
+        let e = world.error_ns(&core).unwrap().abs();
+        assert!(e <= 2 * LOCK_BOUND_NS, "{e} ns off the line");
+    }
+    let m = core.model();
+    assert_eq!((m.epoch, m.reanchors), (0, 0));
+    assert!(m.locked);
+}
+
+/// An outage between the first window and its confirmation: the confirmation is dropped with the
+/// other measurements, and the return is no further new base.
+#[test]
+fn an_outage_before_the_confirmation_drops_it_246() {
+    let mut world = World::new(0x5eed_6246, 5_000.0);
+    let mut core = settled_then_another_base_246(&mut world);
+    world.late_ns = 3_000_000;
+    world.late = (1..=WINDOW_SAMPLES as u16)
+        .map(|n| world.seq.wrapping_add(n))
+        .collect();
+    for _ in 0..WINDOW_SAMPLES {
+        world.tick(&mut [&mut core]);
+    }
+    assert_eq!(core.model().epoch, 1);
+    world.silence(15_000_000_000, &mut [&mut core]);
+    assert!(core.model().holdover);
+    for _ in 0..(60 * 4) {
+        world.tick(&mut [&mut core]);
+    }
+    let m = core.model();
+    assert!(m.locked, "{m:?}");
+    assert_eq!((m.epoch, m.reanchors), (1, 2), "re-aligned, no new base");
+    assert!(world.error_ns(&core).unwrap().abs() <= LOCK_BOUND_NS);
+}
