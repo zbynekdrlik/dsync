@@ -33,7 +33,7 @@ use crate::gm_filter::GmAllowlist;
 use crate::lock_gate::PhaseLockGate;
 use crate::phase_window;
 use crate::ptp::{PtpV1Control, PtpV1FollowUpBody, PtpV1Header, PtpV1SyncMessageBody};
-use crate::ptp_phase_lock::{AnchorEvent, PhaseLockCore};
+use crate::ptp_phase_lock::{AnchorEvent, PhaseLockCore, DISCONTINUITY_NS};
 use crate::ptp_rejoin::REJOIN_AFTER;
 use crate::rate_servo::{MonoNs, OffsetMeasurement, RateServo, ServoWord, WordDeviation};
 use crate::sync_port::{PortId, PortLock, PortVerdict};
@@ -634,20 +634,25 @@ impl FollowerCore {
             self.seed_accepted,
             self.stale,
         );
-        // dsync#246: a REQUESTED re-base (another grandmaster or source: this window holds only its
-        // Syncs) is taken on the first window, not on the settled floor's third (2 s more, with
-        // the published time in the old base and the gate dropped). The settled floor then asks
-        // once more: a rest within 1 ms goes along the pull (#158), a larger one re-anchors. A
-        // time jump under the same grandmaster id waits for the settled floor, as its first
-        // window can hold both bases.
+        // dsync#246: after a REQUESTED re-base (another grandmaster or source, so the window began
+        // with its first Sync) a time beyond `DISCONTINUITY_NS` is another base, which no receive
+        // delay makes: taken on the first window, not on the settled floor's third (2 s more in
+        // the old base, the gate dropped). The settled floor then asks once more: a rest within
+        // 1 ms goes along the pull (#158), a larger one re-anchors. Everything nearer may be late
+        // Syncs, and a jump under the same grandmaster id may mix two bases: both wait for the
+        // settled floor.
         let settled_floor = self.floor.len() >= crate::delay_floor::FLOOR_SLOPE_MIN_WINDOWS;
         let confirming = settled_floor && self.rebase_unconfirmed;
         if confirming {
             self.rebase_unconfirmed = false;
             self.core.request_rebase();
         }
-        self.core
-            .set_provisional(!settled_floor && !self.core.rebase_pending());
+        let another_base = self.core.rebase_pending()
+            && self
+                .core
+                .anchor_ns()
+                .is_some_and(|d| median.wrapping_sub(d).saturating_abs() > DISCONTINUITY_NS);
+        self.core.set_provisional(!settled_floor && !another_base);
         if let Some(s) = self.floor.fit_sample() {
             self.core.set_fit_sample(s.ns);
         }

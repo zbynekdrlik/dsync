@@ -170,7 +170,8 @@ arithmetic bit-for-bit. `MonoNs` lets the follower and its simulations run witho
   the settled delay floor (3 windows = 2.8 s), and the refused windows (`error_ns: None`) read as
   `lock gate: Disengaged`. Now the follower takes the first window and asks once more on the
   settled floor (`rebase_unconfirmed`): ≤ 1 ms goes along the pull, more is a second counted
-  re-anchor. Fewer than 4 Syncs is not safe: candidates flip for ~0.6 s in a real election. A
+  re-anchor. Only a time > 1 s off counts as another base; nearer may be late Syncs and waits.
+  Fewer than 4 Syncs is not safe: candidates flip for ~0.6 s in a real election. A
   time jump under the SAME id still waits (its first window can mix two bases), and so does the
   service, whose re-anchor moves the fleet date.
 - Holdover: no allowed time message for `REJOIN_AFTER` (10 s). The follower then holds the
