@@ -1643,3 +1643,131 @@ fn a_refused_acquisition_fit_keeps_measuring_until_it_passes_235() {
         "the world no longer refuses the 20 s fit: it tests nothing"
     );
 }
+
+/// dsync#246: iemmixer's handover of 23.12.2026: the Dante grandmaster's real Sync spacing, a
+/// settled follower, then a grandmaster with another time base.
+fn settled_then_another_base_246(world: &mut World) -> FollowerCore {
+    world.sync_period_ns = 254_000_000;
+    let mut core = new_core(world);
+    run_to_lock(world, &mut core, 300);
+    for _ in 0..(180 * 4) {
+        world.tick(&mut [&mut core]);
+    }
+    assert!(core.model().locked && core.model().epoch == 0);
+    world.gm = GM_B;
+    world.gm_base += 5_985_961_936_321;
+    core
+}
+
+#[test]
+fn a_new_time_base_is_taken_on_its_first_full_window_and_the_lock_stays_246() {
+    let mut world = World::new(0x5eed_0246, 5_000.0);
+    let mut core = settled_then_another_base_246(&mut world);
+    for n in 1..WINDOW_SAMPLES {
+        world.tick(&mut [&mut core]);
+        assert_eq!(core.model().epoch, 0, "{n} Syncs are no window");
+    }
+    world.tick(&mut [&mut core]);
+    assert_eq!(core.model().epoch, 1, "one window of the new grandmaster");
+    for _ in 0..(60 * 4) {
+        assert!(core.model().locked, "the lock dropped: {:?}", core.model());
+        let e = world.error_ns(&core).unwrap().abs();
+        assert!(e <= SETTLED_BOUND_NS, "{e} ns off the new line");
+        world.tick(&mut [&mut core]);
+    }
+    let m = core.model();
+    assert_eq!(
+        (m.epoch, m.reanchors),
+        (1, 1),
+        "one step, the rest is slewed"
+    );
+}
+
+/// Candidates that follow each other faster than a window (18:37:53 on the same box: several for
+/// 0.6 s) move nothing; only the one that stays does.
+#[test]
+fn candidates_shorter_than_a_window_never_move_the_base_246() {
+    let mut world = World::new(0x5eed_1246, 5_000.0);
+    let mut core = settled_then_another_base_246(&mut world);
+    let base = world.gm_base;
+    for round in 0..6 {
+        (world.gm, world.gm_base) = if round % 2 == 0 {
+            (GM_B, base)
+        } else {
+            (GM_A, base + 9_000_000_000_000)
+        };
+        for _ in 0..(WINDOW_SAMPLES - 1) {
+            world.tick(&mut [&mut core]);
+            assert_eq!(core.model().epoch, 0, "round {round}");
+        }
+    }
+    (world.gm, world.gm_base) = (GM_B, base);
+    for _ in 0..WINDOW_SAMPLES {
+        world.tick(&mut [&mut core]);
+    }
+    assert_eq!((core.model().epoch, core.model().reanchors), (1, 1));
+    assert!(world.error_ns(&core).unwrap().abs() <= SETTLED_BOUND_NS);
+}
+
+/// A first window whose Syncs all came 3 ms late puts the base 3 ms off: the settled floor
+/// corrects it (a second, counted re-anchor), it is not slewed for minutes.
+#[test]
+fn a_first_window_that_came_late_is_corrected_on_the_settled_floor_246() {
+    let mut world = World::new(0x5eed_2246, 5_000.0);
+    let mut core = settled_then_another_base_246(&mut world);
+    world.late_ns = 3_000_000;
+    world.late = (1..=WINDOW_SAMPLES as u16)
+        .map(|n| world.seq.wrapping_add(n))
+        .collect();
+    for _ in 0..WINDOW_SAMPLES {
+        world.tick(&mut [&mut core]);
+    }
+    assert_eq!(core.model().epoch, 1);
+    assert!(world.error_ns(&core).unwrap().abs() > 2_900_000);
+    for _ in 0..(2 * WINDOW_SAMPLES) {
+        world.tick(&mut [&mut core]);
+    }
+    assert_eq!((core.model().epoch, core.model().reanchors), (2, 2));
+    assert!(world.error_ns(&core).unwrap().abs() <= SETTLED_BOUND_NS);
+}
+
+/// mbc's USB card (a third of the Syncs on the floor, the rest up to 4 ms late): the first
+/// window's rest is retired along the pull, and the lock holds or returns.
+#[test]
+fn a_usb_cards_first_window_leaves_a_rest_the_pull_retires_246() {
+    for seed in 0..20u64 {
+        let mut world = World::new(0x5eed_3246 + seed * 7_919, 5_000.0);
+        world.usb_delay = true;
+        let mut core = settled_then_another_base_246(&mut world);
+        for _ in 0..WINDOW_SAMPLES {
+            world.tick(&mut [&mut core]);
+        }
+        assert_eq!(core.model().epoch, 1, "seed {seed}");
+        let first = world.error_ns(&core).unwrap();
+        for _ in 0..(120 * 4) {
+            world.tick(&mut [&mut core]);
+        }
+        let e = world.error_ns(&core).unwrap();
+        eprintln!("seed {seed}: {first} ns at the re-anchor, {e} ns after 120 s");
+        assert!(core.model().locked, "seed {seed}: {:?}", core.model());
+        assert!(first.abs() <= 1_000_000, "seed {seed}: {first} ns");
+        assert!(e.abs() <= 100_000, "seed {seed}: {e} ns after 120 s");
+    }
+}
+
+/// The SAME grandmaster id whose time jumps (a restart) keeps the settled floor's three windows:
+/// its first window can hold Syncs of both bases.
+#[test]
+fn a_time_jump_under_the_same_grandmaster_still_waits_for_the_settled_floor_246() {
+    let mut world = World::new(0x5eed_4246, 5_000.0);
+    let mut core = settled_then_another_base_246(&mut world);
+    world.gm = GM_A;
+    let mut syncs = 0;
+    while core.model().epoch == 0 {
+        world.tick(&mut [&mut core]);
+        syncs += 1;
+        assert!(syncs <= 5 * WINDOW_SAMPLES);
+    }
+    assert!(syncs > 2 * WINDOW_SAMPLES, "after {syncs} Syncs");
+    assert!(world.error_ns(&core).unwrap().abs() <= SETTLED_BOUND_NS);
+}
