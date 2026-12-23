@@ -33,7 +33,7 @@ use crate::gm_filter::GmAllowlist;
 use crate::lock_gate::PhaseLockGate;
 use crate::phase_window;
 use crate::ptp::{PtpV1Control, PtpV1FollowUpBody, PtpV1Header, PtpV1SyncMessageBody};
-use crate::ptp_phase_lock::{AnchorEvent, PhaseLockCore};
+use crate::ptp_phase_lock::{AnchorEvent, PhaseLockCore, DISCONTINUITY_NS};
 use crate::ptp_rejoin::REJOIN_AFTER;
 use crate::rate_servo::{MonoNs, OffsetMeasurement, RateServo, ServoWord, WordDeviation};
 use crate::sync_port::{PortId, PortLock, PortVerdict};
@@ -136,6 +136,9 @@ pub struct FollowerCore {
     window: Vec<Sample>,
     /// dsync#160: the window minima of the last ~10 s; their floor is the phase measurement.
     floor: DelayFloor,
+    /// dsync#246: the base was taken on a new grandmaster's first window; the settled floor
+    /// still has to confirm it.
+    rebase_unconfirmed: bool,
     last_window_t1_ns: Option<i64>,
     rate: RateServo<MonoNs>,
     core: PhaseLockCore,
@@ -183,6 +186,7 @@ impl FollowerCore {
             prev_t1_ns: 0,
             window: Vec::with_capacity(WINDOW_SAMPLES),
             floor: DelayFloor::new(),
+            rebase_unconfirmed: false,
             last_window_t1_ns: None,
             rate: RateServo::new(),
             core: PhaseLockCore::new(),
@@ -431,6 +435,7 @@ impl FollowerCore {
         self.pending.clear();
         self.window.clear();
         self.floor.clear();
+        self.rebase_unconfirmed = false;
         self.prev_t1_ns = 0;
         self.last_window_t1_ns = None;
         self.rate.reset_measurement();
@@ -629,8 +634,25 @@ impl FollowerCore {
             self.seed_accepted,
             self.stale,
         );
-        self.core
-            .set_provisional(self.floor.len() < crate::delay_floor::FLOOR_SLOPE_MIN_WINDOWS);
+        // dsync#246: after a REQUESTED re-base (another grandmaster or source, so the window began
+        // with its first Sync) a time beyond `DISCONTINUITY_NS` is another base, which no receive
+        // delay makes: taken on the first window, not on the settled floor's third (2 s more in
+        // the old base, the gate dropped). The settled floor then asks once more: a rest within
+        // 1 ms goes along the pull (#158), a larger one re-anchors. Everything nearer may be late
+        // Syncs, and a jump under the same grandmaster id may mix two bases: both wait for the
+        // settled floor.
+        let settled_floor = self.floor.len() >= crate::delay_floor::FLOOR_SLOPE_MIN_WINDOWS;
+        let confirming = settled_floor && self.rebase_unconfirmed;
+        if confirming {
+            self.rebase_unconfirmed = false;
+            self.core.request_rebase();
+        }
+        let another_base = self.core.rebase_pending()
+            && self
+                .core
+                .anchor_ns()
+                .is_some_and(|d| median.wrapping_sub(d).saturating_abs() > DISCONTINUITY_NS);
+        self.core.set_provisional(!settled_floor && !another_base);
         if let Some(s) = self.floor.fit_sample() {
             self.core.set_fit_sample(s.ns);
         }
@@ -735,12 +757,17 @@ impl FollowerCore {
             AnchorEvent::Rebased { old_ns, new_ns } => {
                 self.epoch = self.epoch.wrapping_add(1);
                 self.reanchors = self.reanchors.wrapping_add(1);
+                self.rebase_unconfirmed = !settled_floor;
                 info!(
                     "[FOLLOWER] new time base: re-anchored by {:+}ns (epoch {})",
                     new_ns.wrapping_sub(old_ns),
                     self.epoch
                 );
             }
+            AnchorEvent::GmContinued { residual_ns } if confirming => info!(
+                "[FOLLOWER] new time base confirmed on the settled floor: {:+.1}us retired along the pull",
+                residual_ns as f64 / 1_000.0
+            ),
             AnchorEvent::GmContinued { residual_ns } => {
                 // dsync#158: the same time base: D_v kept, the residual slewed out (no step).
                 info!(
