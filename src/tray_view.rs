@@ -1,10 +1,10 @@
 //! The tray's platform-neutral view of the daemon status (dsync#132).
 //!
-//! `dsync-tray` runs on Windows (winit event loop, status over the named pipe
-//! `\\.\pipe\dsync`) and on Linux (gtk main loop, status over the daemon's HTTP
-//! endpoint `127.0.0.1:8898/status`). Both shells draw the SAME icon with the SAME
-//! colour for the same clock state and show the same menu text, so every decision
-//! that does not need a window system lives here, once, with its unit tests:
+//! `dsync-tray` reads the status over the named pipe `\\.\pipe\dsync` on Windows and over the
+//! daemon's HTTP endpoint `127.0.0.1:8898/status` on Linux; the icon itself is `wstack-tray`'s
+//! (dsync#249). Both systems draw the SAME icon with the SAME colour for the same clock state and
+//! show the same status lines, so every decision that does not need a window system lives here,
+//! once, with its unit tests:
 //!
 //! - [`TrayStatus`]: the subset of `/status` the tray reads (serde defaults let an
 //!   older daemon's JSON parse);
@@ -13,18 +13,20 @@
 //!   never a stale green;
 //! - [`render_icon_rgba`]: the 32x32 RGBA pixels of that icon, a clock face (dsync#177);
 //! - [`status_texts`] / [`offline_texts`]: the tooltip and the read-only menu lines;
-//! - [`ClockAlarmCadence`]: when the Windows tray raises the dsync#114 NO PTP CLOCK
-//!   balloon (the Linux daemon already `notify-send`s it itself);
+//! - [`Notices`]: what the Windows tray notifies about, with [`ClockAlarmCadence`] for the
+//!   dsync#114 NO PTP CLOCK balloon (the Linux daemon already `notify-send`s it itself);
+//! - [`Action`]: what a menu line does, and the id its clicks are counted under (dsync#228);
 //! - [`fetch_status`]: one HTTP/1.0 GET of the status endpoint with plain `std::net`
 //!   (the Linux shell's transport), bounded by one deadline; any failure reads as offline;
 //! - [`status_endpoint_from_config`]: the endpoint port read from the daemon's own
 //!   `config.json` (`http_status.port`, default 8898).
 
-use crate::clock_alarm::{compose_message, ClockAlarmStatus, CLOCK_ALARM_INTERVAL_FLOOR_S};
+use crate::clock_alarm::{
+    compose_message, ClockAlarmStatus, CLOCK_ALARM_INTERVAL_FLOOR_S, CLOCK_ALARM_TITLE,
+};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Width and height of the tray icon in pixels.
@@ -186,15 +188,6 @@ impl IconSpec {
     /// The icon shown before the first status arrives (yellow, connecting).
     pub fn connecting() -> Self {
         IconSpec::plain(RGB_ACQUIRING)
-    }
-
-    /// True when two specs draw a visibly identical icon: same colour and badge, and a
-    /// pulse ring within 0.05 (about 9 of 255 alpha levels at the ring's inner edge).
-    /// The Linux shell skips re-setting an identical icon (each set writes a PNG).
-    pub fn same_look(&self, other: &IconSpec) -> bool {
-        self.rgb == other.rgb
-            && self.update_badge == other.update_badge
-            && (self.pulse - other.pulse).abs() < 0.05
     }
 }
 
@@ -380,6 +373,16 @@ pub fn offline_ended_message(status: &TrayStatus) -> &'static str {
     }
 }
 
+/// The texts until the first reading.
+pub fn connecting_texts(version: &str) -> TrayTexts {
+    TrayTexts {
+        tooltip: format!("dsync v{} - Connecting...", version),
+        status_line: "Status: Connecting...".to_string(),
+        mode_line: "Mode: --".to_string(),
+        gm_line: "PTP Master: --".to_string(),
+    }
+}
+
 /// The texts while the daemon does not answer.
 pub fn offline_texts(version: &str) -> TrayTexts {
     TrayTexts {
@@ -446,6 +449,72 @@ impl ClockAlarmCadence {
     }
 }
 
+/// One notification to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub title: &'static str,
+    pub text: String,
+}
+
+/// The Windows tray's notifications: told every reading, it answers what changed. The first status
+/// is where it starts from, so a tray that has just started says nothing but a standing clock
+/// alarm. A change of the lock or of NANO is the icon's colour alone.
+#[derive(Debug, Default)]
+pub struct Notices {
+    online: bool,
+    /// `ntp_failed` and "NTP-only" of the last status, `None` before the first.
+    last: Option<(bool, bool)>,
+    alarm: ClockAlarmCadence,
+}
+
+impl Notices {
+    /// `None` = the daemon does not answer.
+    pub fn read(&mut self, status: Option<&TrayStatus>, now: Instant) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        let mut tell = |title, text: &str| {
+            notices.push(Notice {
+                title,
+                text: text.to_string(),
+            })
+        };
+        let was_online = std::mem::replace(&mut self.online, status.is_some());
+        let Some(status) = status else {
+            if was_online {
+                tell("dsync", "Service offline");
+            }
+            return notices;
+        };
+        let ntp_only = tray_state(Some(status)) == TrayState::NtpOnly;
+        if let Some((ntp_failed_before, ntp_only_before)) =
+            self.last.replace((status.ntp_failed, ntp_only))
+        {
+            // One of them for one reading: a lost date says more than the state of PTP.
+            match (status.ntp_failed, ntp_failed_before) {
+                // #68: also a node that measures nothing any more, so not "server unreachable".
+                (true, false) => tell("dsync", "UTC alignment stale - NTP not tracking"),
+                (false, true) => tell("dsync", "UTC alignment restored"),
+                _ => match (ntp_only, ntp_only_before) {
+                    (true, false) => tell("dsync", "PTP offline - running NTP-only sync"),
+                    (false, true) => tell("dsync", offline_ended_message(status)),
+                    _ => {}
+                },
+            }
+            if !was_online {
+                tell("dsync", "Service connected");
+            }
+        }
+        match self
+            .alarm
+            .decide(&status.clock_alarm, status.clock_alarm_interval_s, now)
+        {
+            AlarmAction::Raise(message) => tell(CLOCK_ALARM_TITLE, &message),
+            AlarmAction::Cleared => tell("dsync", CLOCK_RESTORED_MESSAGE),
+            AlarmAction::Quiet => {}
+        }
+        notices
+    }
+}
+
 /// Parse one raw HTTP answer of the status endpoint. Anything but a `200` with a status
 /// JSON body (another code, no header end, a truncated or foreign body) is `None`.
 pub fn parse_status_response(raw: &[u8]) -> Option<TrayStatus> {
@@ -506,69 +575,32 @@ pub fn status_endpoint_from_config(config_json: Option<&str>) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Where the Linux tray keeps its single-instance lock: `$XDG_RUNTIME_DIR` (per user)
-/// when set and non-empty, else a per-uid file in `/tmp`.
-pub fn lock_file_path(xdg_runtime_dir: Option<&str>, uid: u32) -> PathBuf {
-    match xdg_runtime_dir {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("dsync-tray.lock"),
-        _ => PathBuf::from(format!("/tmp/dsync-tray-{}.lock", uid)),
-    }
+/// What a clickable menu line does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    RestartService,
+    StopService,
+    StartService,
+    OpenLogFile,
+    ViewLiveLog,
+    EditConfiguration,
+    Upgrade,
+    Quit,
 }
 
-/// dsync#228 — the tray's clickable controls by stable id (the fleet's UI-usage rule). Each
-/// clickable menu item is registered once under its id, and the event loop records ANY event
-/// through [`UsageControls::control_for`]: no per-control recording code.
-pub mod controls {
-    pub const QUIT: &str = "quit";
-    pub const RESTART_SERVICE: &str = "restart_service";
-    pub const START_STOP_SERVICE: &str = "start_stop_service";
-    pub const OPEN_LOG_FILE: &str = "open_log_file";
-    pub const VIEW_LIVE_LOG: &str = "view_live_log";
-    pub const EDIT_CONFIGURATION: &str = "edit_configuration";
-    pub const CHECK_FOR_UPDATES: &str = "check_for_updates";
-}
-
-/// The menu-item id -> control id map of one tray menu.
-#[derive(Debug, Default)]
-pub struct UsageControls {
-    items: Vec<(String, &'static str)>,
-}
-
-impl UsageControls {
-    /// Register a clickable item. A bad control id, or a menu item or control id registered
-    /// twice, is refused: two items must never count as one control.
-    pub fn register(&mut self, menu_id: &str, control: &'static str) -> Result<(), String> {
-        if !crate::ui_usage::valid_id(control) {
-            return Err(format!("bad control id {:?}", control));
+impl Action {
+    /// The stable id its clicks are counted under (dsync#228, the fleet's UI-usage rule). Stop and
+    /// Start are one control: one line of the menu, whose text follows the service.
+    pub fn control(self) -> &'static str {
+        match self {
+            Action::RestartService => "restart_service",
+            Action::StopService | Action::StartService => "start_stop_service",
+            Action::OpenLogFile => "open_log_file",
+            Action::ViewLiveLog => "view_live_log",
+            Action::EditConfiguration => "edit_configuration",
+            Action::Upgrade => "check_for_updates",
+            Action::Quit => "quit",
         }
-        if self
-            .items
-            .iter()
-            .any(|(m, c)| m == menu_id || *c == control)
-        {
-            return Err(format!(
-                "menu item {:?} / control {:?} registered twice",
-                menu_id, control
-            ));
-        }
-        self.items.push((menu_id.to_string(), control));
-        Ok(())
-    }
-
-    /// The control of a menu event, `None` for an unregistered item.
-    pub fn control_for(&self, menu_id: &str) -> Option<&'static str> {
-        self.items
-            .iter()
-            .find(|(m, _)| m == menu_id)
-            .map(|(_, c)| *c)
-    }
-
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 }
 
@@ -614,25 +646,14 @@ pub fn post_usage(addr: SocketAddr, control: &str, timeout: Duration) -> Result<
         .ok_or_else(|| format!("no HTTP status in {:?}", text))
 }
 
-/// Record one menu event: a registered item's control is posted to the daemon on its own
-/// thread (a click never waits on the network); an unregistered item is reported. Skipped when
-/// `DSYNC_UI_USAGE` turns reporting off. Returns the sending thread: a caller about to exit (Quit)
-/// joins it, or the click is lost with the process (each step is bounded by 1 s).
-pub fn report_click(
-    usage: &UsageControls,
-    menu_id: &str,
-    addr: SocketAddr,
-) -> Option<std::thread::JoinHandle<()>> {
+/// Post one click to the daemon on its own thread: a click never waits on the network. Skipped
+/// when `DSYNC_UI_USAGE` turns reporting off. Returns the sending thread: a caller about to exit
+/// (Quit) joins it, or the click is lost with the process (each step is bounded by 1 s).
+pub fn report_click(action: Action, addr: SocketAddr) -> Option<std::thread::JoinHandle<()>> {
     if !usage_enabled(std::env::var("DSYNC_UI_USAGE").ok().as_deref()) {
         return None;
     }
-    let Some(control) = usage.control_for(menu_id) else {
-        eprintln!(
-            "dsync-tray: menu item {:?} has no usage id: not recorded",
-            menu_id
-        );
-        return None;
-    };
+    let control = action.control();
     let spawned =
         std::thread::Builder::new()
             .name("ui-usage".into())

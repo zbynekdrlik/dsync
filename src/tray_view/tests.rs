@@ -156,23 +156,6 @@ fn state_labels_are_distinct() {
     assert_eq!(TrayState::Offline.label(), "OFFLINE");
 }
 
-#[test]
-fn same_look_ignores_tiny_pulse_changes_only() {
-    let a = IconSpec {
-        rgb: RGB_LOCKED,
-        pulse: 0.20,
-        update_badge: false,
-    };
-    assert!(a.same_look(&IconSpec { pulse: 0.24, ..a }));
-    assert!(!a.same_look(&IconSpec { pulse: 0.30, ..a }));
-    assert!(!a.same_look(&IconSpec { rgb: RGB_NANO, ..a }));
-    assert!(!a.same_look(&IconSpec {
-        update_badge: true,
-        ..a
-    }));
-    assert_eq!(IconSpec::connecting(), IconSpec::plain(RGB_ACQUIRING));
-}
-
 // ---------------------------------------------------------------------------
 // pixels
 // ---------------------------------------------------------------------------
@@ -288,6 +271,13 @@ fn mode_name_falls_back_for_an_old_daemon() {
     assert_eq!(mode_name(&status("", true, true, 0.0)), "LOCK");
     assert_eq!(mode_name(&status("", false, true, 0.0)), "ACQ");
     assert_eq!(mode_name(&status("PROD", false, true, 0.0)), "PROD");
+}
+
+#[test]
+fn connecting_texts_name_the_version() {
+    let texts = connecting_texts("1.2.3");
+    assert_eq!(texts.tooltip, "dsync v1.2.3 - Connecting...");
+    assert_eq!(texts.status_line, "Status: Connecting...");
 }
 
 #[test]
@@ -578,23 +568,6 @@ fn the_endpoint_port_comes_from_the_daemon_config() {
 }
 
 #[test]
-fn lock_file_prefers_the_runtime_dir() {
-    assert_eq!(
-        lock_file_path(Some("/run/user/1000"), 1000),
-        PathBuf::from("/run/user/1000/dsync-tray.lock")
-    );
-    // No runtime dir: a per-user file in /tmp, never one shared by every user.
-    assert_eq!(
-        lock_file_path(Some(""), 1000),
-        PathBuf::from("/tmp/dsync-tray-1000.lock")
-    );
-    assert_eq!(
-        lock_file_path(None, 1001),
-        PathBuf::from("/tmp/dsync-tray-1001.lock")
-    );
-}
-
-#[test]
 fn the_alarm_floor_is_the_daemon_floor() {
     assert_eq!(
         CLOCK_ALARM_TRAY_FLOOR_S,
@@ -870,35 +843,123 @@ fn clock_hands_coverage_is_a_round_capped_stroke_177() {
 }
 
 #[test]
-fn every_tray_control_id_is_valid_and_distinct_228() {
-    let all = [
-        controls::QUIT,
-        controls::RESTART_SERVICE,
-        controls::START_STOP_SERVICE,
-        controls::OPEN_LOG_FILE,
-        controls::VIEW_LIVE_LOG,
-        controls::EDIT_CONFIGURATION,
-        controls::CHECK_FOR_UPDATES,
-    ];
-    let mut reg = UsageControls::default();
-    for (i, c) in all.iter().enumerate() {
-        reg.register(&format!("item-{}", i), c)
-            .unwrap_or_else(|e| panic!("{}", e));
-    }
-    assert_eq!(reg.len(), all.len());
-    assert_eq!(reg.control_for("item-1"), Some(controls::RESTART_SERVICE));
-    assert_eq!(reg.control_for("separator"), None);
+fn every_action_counts_under_a_valid_id_of_its_own_228() {
+    let ids: Vec<_> = [
+        Action::RestartService,
+        Action::StopService,
+        Action::OpenLogFile,
+        Action::ViewLiveLog,
+        Action::EditConfiguration,
+        Action::Upgrade,
+        Action::Quit,
+    ]
+    .map(Action::control)
+    .to_vec();
+    assert_eq!(
+        ids,
+        [
+            "restart_service",
+            "start_stop_service",
+            "open_log_file",
+            "view_live_log",
+            "edit_configuration",
+            "check_for_updates",
+            "quit"
+        ],
+        "the daemon's counts go on under the ids they have"
+    );
+    assert!(ids.iter().all(|id| crate::ui_usage::valid_id(id)));
+    // One line of the menu, whose text follows the service.
+    assert_eq!(
+        Action::StartService.control(),
+        Action::StopService.control()
+    );
+}
+
+/// What the notifications say for one reading after another.
+fn told(readings: &[Option<TrayStatus>]) -> Vec<Vec<String>> {
+    let (mut notices, start) = (Notices::default(), Instant::now());
+    let each = readings.iter().zip(0..).map(|(reading, i)| {
+        let now = start + Duration::from_secs(2 * i);
+        let told = notices.read(reading.as_ref(), now);
+        told.into_iter().map(|n| n.text).collect()
+    });
+    each.collect()
 }
 
 #[test]
-fn a_control_without_a_valid_id_or_registered_twice_is_refused_228() {
-    let mut reg = UsageControls::default();
-    assert!(reg.register("1", "").is_err());
-    assert!(reg.register("1", "Restart Service").is_err());
-    reg.register("1", controls::QUIT).unwrap();
-    assert!(reg.register("1", controls::RESTART_SERVICE).is_err());
-    assert!(reg.register("2", controls::QUIT).is_err());
-    assert_eq!(reg.len(), 1);
+fn a_tray_that_starts_says_nothing_whatever_it_finds_249() {
+    let ntp_failed = TrayStatus {
+        ntp_failed: true,
+        ..status("NTP-only", false, false, 0.0)
+    };
+    let quiet: &[&[String]] = &[&[], &[]];
+    assert_eq!(told(&[Some(ntp_failed.clone()), Some(ntp_failed)]), quiet);
+    // Started before the service: no "connected" for the first status, and no "offline" either.
+    assert_eq!(told(&[None, Some(status("LOCK", true, true, 0.0))]), quiet);
+}
+
+#[test]
+fn the_service_going_and_coming_is_told_once_249() {
+    let up = || Some(status("LOCK", true, true, 0.0));
+    let told = told(&[up(), None, None, up(), up()]);
+    let expected: &[&[&str]] = &[&[], &["Service offline"], &[], &["Service connected"], &[]];
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn ptp_and_ntp_are_told_when_they_change_249() {
+    let reading = |mode, ntp_failed| {
+        Some(TrayStatus {
+            ntp_failed,
+            ..status(mode, mode != "NTP-only", true, 0.0)
+        })
+    };
+    let told = told(&[
+        reading("LOCK", false),
+        reading("NANO", false),
+        reading("NTP-only", false),
+        reading("NTP-only", false),
+        reading("LOCK", false),
+        reading("NTP-only", false),
+        reading("FALLBACK", false),
+        reading("LOCK", true),
+        reading("LOCK", false),
+        // Both at once: the date alone.
+        reading("NTP-only", true),
+    ]);
+    let expected: &[&[&str]] = &[
+        &[],
+        &[],
+        &["PTP offline - running NTP-only sync"],
+        &[],
+        &["PTP restored - resuming PTP sync"],
+        &["PTP offline - running NTP-only sync"],
+        &["No PTP leader - on the dsync fallback time source"],
+        &["UTC alignment stale - NTP not tracking"],
+        &["UTC alignment restored"],
+        &["UTC alignment stale - NTP not tracking"],
+    ];
+    assert_eq!(told, expected);
+}
+
+#[test]
+fn a_standing_clock_alarm_is_told_at_the_start_under_its_own_title_249() {
+    let reading = |active, since| TrayStatus {
+        clock_alarm: alarm(active, since),
+        clock_alarm_interval_s: 60,
+        ..status("LOCK", true, true, 0.0)
+    };
+    let (mut notices, now) = (Notices::default(), Instant::now());
+    let first = notices.read(Some(&reading(true, Some(100))), now);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].title, CLOCK_ALARM_TITLE);
+    assert!(notices
+        .read(Some(&reading(true, Some(100))), now)
+        .is_empty());
+    let cleared = notices.read(Some(&reading(false, None)), now);
+    assert_eq!(cleared.len(), 1);
+    assert_eq!(cleared[0].text, CLOCK_RESTORED_MESSAGE);
 }
 
 #[test]
@@ -944,11 +1005,11 @@ fn a_tray_click_reaches_the_daemons_usage_summary_228() {
     );
     thread::sleep(Duration::from_millis(100));
     assert_eq!(
-        post_usage(addr, controls::VIEW_LIVE_LOG, Duration::from_secs(2)),
+        post_usage(addr, Action::ViewLiveLog.control(), Duration::from_secs(2)),
         Ok(204)
     );
     assert_eq!(
-        store.summary()["controls"][controls::VIEW_LIVE_LOG]["count"],
+        store.summary()["controls"][Action::ViewLiveLog.control()]["count"],
         1
     );
 }

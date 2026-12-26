@@ -644,22 +644,11 @@ if ((Test-Path $LegacyDataDir) -and !(Test-Path $NewDataDir)) {
 }
 $DataDir = $NewDataDir
 
-# Kill processes - try graceful close for tray first to avoid ghost icons
+# Kill processes. Each session has a tray of its own (dsync#249), and one that stays keeps its
+# program file open, so all of them end.
 Write-Host "Checking for running processes..."
 Stop-Process -Name "dsync" -Force -ErrorAction SilentlyContinue
-
-# Gracefully close dsync-tray by sending close message to its window
-$trayProc = Get-Process -Name "dsync-tray" -ErrorAction SilentlyContinue
-if ($trayProc) {
-    Write-Host "  - Closing tray application gracefully..."
-    # Try to close main window first (allows cleanup of tray icon)
-    $trayProc.CloseMainWindow() | Out-Null
-    Start-Sleep -Seconds 2
-    # If still running, force kill
-    if (!$trayProc.HasExited) {
-        Stop-Process -Name "dsync-tray" -Force -ErrorAction SilentlyContinue
-    }
-}
+Stop-Process -Name "dsync-tray" -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
 
 # 5. Download Files
