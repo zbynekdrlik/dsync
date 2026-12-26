@@ -1252,6 +1252,49 @@ fn a_handover_with_a_7_ppm_rate_step_at_the_change_keeps_the_lock_166() {
     }
 }
 
+/// dsync#251 (iemmixer-snv, 23.12.2026): the new grandmaster's rate moved ~25 ppm in a straight
+/// line over 15 minutes; the follower lost the lock 7 minutes after the change at -151 µs.
+fn linear_25_ppm_over_15_min(s: f64) -> f64 {
+    25.0 * (s / 870.0).clamp(0.0, 1.0)
+}
+
+fn linear_minus_25_ppm_over_15_min(s: f64) -> f64 {
+    -linear_25_ppm_over_15_min(s)
+}
+
+#[test]
+fn a_new_grandmaster_whose_rate_keeps_moving_never_unlocks_the_follower_251() {
+    for (name, profile) in [
+        ("+25 ppm", linear_25_ppm_over_15_min as fn(f64) -> f64),
+        ("-25 ppm", linear_minus_25_ppm_over_15_min),
+    ] {
+        let mut world = World::new(0x5eed_0251, 5_000.0);
+        let mut core = new_core(&world);
+        run_to_lock(&mut world, &mut core, 300);
+        for _ in 0..(120 * 8) {
+            world.tick(&mut [&mut core]);
+        }
+        let t = world.t;
+        let a_now = world.gm_time(t);
+        world.gm = GM_B;
+        world.gm_base = a_now - t - (t as f64 * world.gm_ppm * 1e-6) as i64;
+        world.gm_profile = Some(profile);
+        world.gm_profile_t0 = t;
+        let (mut worst_e, mut lost_at) = (0i64, None);
+        for i in 0..(1_100 * 8) {
+            world.tick(&mut [&mut core]);
+            worst_e = worst_e.max(world.error_ns(&core).expect("anchored").abs());
+            if !core.model().locked && lost_at.is_none() {
+                lost_at = Some(i as f64 / 8.0);
+            }
+        }
+        eprintln!("dsync#251 {name}: worst |e| {worst_e} ns, lock lost at {lost_at:?} s");
+        assert_eq!(core.model().gm_uuid, Some(GM_B.grandmaster_uuid));
+        assert_eq!(lost_at, None, "{name}: the lock was lost");
+        assert!(worst_e < 50_000, "{name}: {worst_e} ns off B's line");
+    }
+}
+
 #[test]
 fn a_continued_handover_within_the_settled_bound_never_unsettles_166() {
     // dstack asks a follower to STAY settled through a handover. A continued change keeps `D`
