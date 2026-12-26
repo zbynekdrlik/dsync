@@ -253,7 +253,7 @@ The full text of this rule is in `.claude/rules-reference/clock-discipline-and-t
   (the two-clock bench's words left the truth by 0.63 ppm). The mean's τ is 10 s × g.
 - **A latch on a measured quantity needs an escape valve (the #76 lesson again).** Under ×4 on a
   ±35-50 µs box `g²·mean` read noise past the bound for ever. A running boost holds only while it
-  remembers a START (10 min). Widening the bound by the measured noise also slowed every start.
+  remembers a START (10 min, not counted while the rate still moves, #251). Widening the bound by the measured noise also slowed every start.
 - **Test at the Dante cadence (~1 s windows), not only 0.5 s.** Fewer windows per τ means more
   lag and noise: 6 ppm / 2 min at ±20 µs held at 0.5 s and reached 67 µs at 1 s.
 - **A level shift is not a ramp.** The PI retires a shift at `−K_P·e`, so the unlearned frequency
@@ -266,6 +266,13 @@ The full text of this rule is in `.claude/rules-reference/clock-discipline-and-t
   again): judge by the time since its restart.
 - Measuring before/after on one build: set the arm constant huge (`EXCURSION_ARM_US = 1e12`)
   temporarily. That gives the plain-PI numbers without a second checkout.
+
+**v2.0.1 (#251): a Dante card that takes the clock over can move its rate ~25 ppm in 15 min.** The
+#166 boost ends after 420 s and used to shut this one out until then: every box lost the lock at
+~150 µs, 7 min after the change (SNV, 23.12.2026). Both may run now, the stronger is in force. No
+excursion starts in the first 80 s (`GM_FITS_S`), and its mean starts anew then: the phase an
+unknown rate leaves is in the pull, but the mirror still holds it (only the two-clock bench
+noticed). A fixed time, because the fits end at thresholds two followers can take apart.
 
 **v1.35.14 — decide on a mirror of the plain PI (`excursion/plain_mirror.rs`).** The PR #207
 review's two limits on 1.016 s windows turned out to be one design fault and one detection limit:

@@ -117,8 +117,8 @@ pub const EXCURSION_HOLDOFF_TAPER_S: f64 = 10.0;
 /// ±20 µs window noise at 50.9 µs p99 (51.7 max, 200 runs); 3 s holds it at 49.8 max.
 pub const EXCURSION_RAMP_IN_S: f64 = 3.0;
 
-/// Grandmaster seconds a start is remembered (linearly forgotten): a running boost holds only
-/// while it remembers one. A genuine ramp keeps starting; after a finished one the boost lets go
+/// Grandmaster seconds a start is remembered (linearly forgotten once the frequency rests): a
+/// running boost holds only while it remembers one. After a finished ramp the boost lets go
 /// within this plus the hold and the return even when window noise keeps `needed` up (the third
 /// review: on ±35-50 µs windows the mean alone read past the bound and held the boost for ever).
 pub const EXCURSION_START_MEMORY_S: f64 = 600.0;
@@ -129,7 +129,8 @@ pub const EXCURSION_REPORT_LEVEL: f64 = 0.25;
 /// The charge's whole decay (s): the hold, then the return.
 const EXCURSION_CHARGE_S: f64 = GM_BOOST_HOLD_S + GM_BOOST_RAMP_S;
 
-/// A boost starting from the normal gains in one window (the caller logs it).
+/// A boost starting in one window (the caller logs it); after a grandmaster change it can start
+/// while the #166 boost still runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExcursionArm {
     /// The running mean (µs) of the plain PI's error then.
@@ -162,7 +163,8 @@ pub struct ExcursionBoost {
     loop_word: Option<LoopWord>,
     /// Running mean (µs) of the mirror's error; `None` until the first window of an engagement.
     mean_us: Option<f64>,
-    /// The memory of a start (0-1): `max(memory − dt/`[`EXCURSION_START_MEMORY_S`]`, start)`. A
+    /// The memory of a start (0-1): `max(memory − dt/`[`EXCURSION_START_MEMORY_S`]`, start)`, not
+    /// forgotten while the unlearned frequency is sustained (dsync#251). A
     /// running boost holds only while it remembers a start: the escape valve when window noise
     /// keeps `needed` up after the ramp is gone.
     start_memory: f64,
@@ -207,12 +209,13 @@ impl ExcursionBoost {
         self.mirror.as_ref().map(|m| m.e_us())
     }
 
-    /// Boosts started from the normal gains since start.
+    /// Boosts started since start.
     pub fn arms(&self) -> u32 {
         self.arms
     }
 
-    /// The mean restarts (an engagement, a re-anchor, a followed step: `e` is a new quantity).
+    /// The mean restarts (an engagement, a re-anchor, a followed step, the end of the fits after a
+    /// grandmaster change: `e` is a new quantity).
     pub fn restart_mean(&mut self) {
         self.mirror = None;
         self.mean_us = None;
@@ -322,7 +325,7 @@ impl ExcursionBoost {
     /// One window the PI took: `tracked_us` = the error it tracked (`e` minus a running pull),
     /// `dt` its grandmaster seconds, `armable` = no boot fit owns the frequency and no frequency
     /// step was followed in this window. The core hands the real word first
-    /// ([`Self::set_loop_word`]). Returns the window where a boost starts from the normal gains.
+    /// ([`Self::set_loop_word`]). Returns the window where a boost starts.
     pub fn observe(&mut self, tracked_us: f64, dt: f64, armable: bool) -> Option<ExcursionArm> {
         let plain_us = self.mirror_window(tracked_us, dt);
         let (mean, unlearned) = self.measure(plain_us, dt);
@@ -337,22 +340,30 @@ impl ExcursionBoost {
             EXCURSION_ARM_US + EXCURSION_ARM_TAPER_US,
         );
         // Only a START needs the unlearned frequency (a ramp, not a level shift or a step).
-        let start = match (unlearned, sustained) {
+        let (start, moving) = match (unlearned, sustained) {
             (Some(u), Some(u_low)) => {
-                taper(
-                    -u.abs(),
-                    -(EXCURSION_MAX_RATE_PPM + 1.0),
-                    -(EXCURSION_MAX_RATE_PPM - 1.0),
-                ) * taper(u_low, EXCURSION_UNLEARNED_PPM, EXCURSION_UNLEARNED_FULL_PPM)
+                let moving = taper(u_low, EXCURSION_UNLEARNED_PPM, EXCURSION_UNLEARNED_FULL_PPM);
+                let start = moving
+                    * taper(
+                        -u.abs(),
+                        -(EXCURSION_MAX_RATE_PPM + 1.0),
+                        -(EXCURSION_MAX_RATE_PPM - 1.0),
+                    )
                     * taper(
                         self.clock_s,
                         EXCURSION_ENGAGE_HOLDOFF_S,
                         EXCURSION_ENGAGE_HOLDOFF_S + EXCURSION_HOLDOFF_TAPER_S,
-                    )
+                    );
+                (start, moving)
             }
-            _ => 0.0,
+            _ => (0.0, 0.0),
         };
-        self.start_memory = (self.start_memory - dt / EXCURSION_START_MEMORY_S).max(start);
+        // dsync#251: a start is not forgotten while the frequency still moves the same way, also
+        // when a steep ramp has carried the plain PI past the step bound. That bound is for a
+        // start only: a real step is the detector's, which restarts the mean.
+        self.start_memory = (self.start_memory - dt * (1.0 - moving) / EXCURSION_START_MEMORY_S)
+            .max(start)
+            .max(0.0);
         // A running boost holds itself up to its own charge, never above it: `needed ≤ 1`, so
         // only a start raises the charge.
         let target = if armable {

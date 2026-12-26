@@ -597,3 +597,149 @@ fn the_mirror_follows_the_tracked_error_through_a_pull_204() {
         "the mirror left the tracked error by {worst} µs"
     );
 }
+
+/// dsync#251 (the SNV network, 23.12.2026 22:33 CET): a Dante card took the grandmaster role over
+/// in the same time base and its rate then moved ~25 ppm in a straight line over 15 minutes
+/// (0.029 ppm/s). companion-snv and iemmixer-snv both read `e` -22 µs after 2.5 min, -137 µs after
+/// 7 min, and lost the lock.
+fn linear_25_ppm_over_15_min(t: f64) -> f64 {
+    25.0 * (t / 870.0).clamp(0.0, 1.0)
+}
+
+/// The same handover with a slower line, and steeper ones: there the plain PI lags by more than
+/// [`EXCURSION_MAX_RATE_PPM`], and a running boost must not be forgotten while the line lasts.
+fn linear_8_ppm_over_15_min(t: f64) -> f64 {
+    8.0 * (t / 900.0).clamp(0.0, 1.0)
+}
+
+fn linear_25_ppm_over_10_min(t: f64) -> f64 {
+    25.0 * (t / 600.0).clamp(0.0, 1.0)
+}
+
+fn linear_40_ppm_over_15_min(t: f64) -> f64 {
+    40.0 * (t / 900.0).clamp(0.0, 1.0)
+}
+
+fn linear_30_ppm_over_15_min(t: f64) -> f64 {
+    30.0 * (t / 900.0).clamp(0.0, 1.0)
+}
+
+/// A line that starts only while the change's own boost returns to the normal gains.
+fn linear_12_ppm_from_200_s(t: f64) -> f64 {
+    12.0 * ((t - 200.0) / 420.0).clamp(0.0, 1.0)
+}
+
+const HANDOVER_LINES: [(&str, Profile); 6] = [
+    ("25 ppm / 15 min", linear_25_ppm_over_15_min),
+    ("8 ppm / 15 min", linear_8_ppm_over_15_min),
+    ("30 ppm / 15 min", linear_30_ppm_over_15_min),
+    ("25 ppm / 10 min", linear_25_ppm_over_10_min),
+    ("40 ppm / 15 min", linear_40_ppm_over_15_min),
+    ("12 ppm / 7 min from 200 s", linear_12_ppm_from_200_s),
+];
+
+/// Two settled cores on the same Dante windows (± ~40 ns of conversion residue) through a
+/// grandmaster change in the same time base, after which the new grandmaster's rate moves along
+/// `sign × profile`: the worst true |e| (µs) and the worst split between the two (ns), 25 min.
+fn handover_run(profile: Profile, sign: f64, jitter_us: f64, seed: u64) -> (f64, f64) {
+    let mut jitter = Jitter::new(seed * 7919 + 5, jitter_us);
+    let mut residue = [
+        Jitter::new(seed * 31 + 7, 0.04),
+        Jitter::new(seed * 57 + 9, 0.04),
+    ];
+    let mut cores = [PhaseLockCore::new(), PhaseLockCore::new()];
+    let osc0 = -3.8;
+    let mut plants = [Plant::new(osc0, -osc0), Plant::new(osc0, -osc0)];
+    let settle = (900.0 / DANTE_DT) as usize;
+    let (mut worst_us, mut split_ns) = (0.0f64, 0.0f64);
+    for n in 0..settle + (1_500.0 / DANTE_DT) as usize {
+        let j = jitter.next();
+        for i in 0..2 {
+            let (c, p) = (&mut cores[i], &mut plants[i]);
+            if n == settle {
+                c.request_rebase();
+            }
+            if n >= settle {
+                p.osc_ppm = osc0 + sign * profile((n - settle) as f64 * DANTE_DT);
+            }
+            let e = D + (p.e_ns + j + residue[i].next()).round() as i64;
+            let out = c.on_window(e, true, -osc0, DANTE_DT);
+            p.advance(out.freq_ppm.expect("engaged"), DANTE_DT);
+            if n >= settle {
+                let anchor = (c.anchor_ns().expect("anchored") - D) as f64;
+                worst_us = worst_us.max((p.e_ns - anchor).abs() / 1_000.0);
+            }
+        }
+        if n >= settle {
+            split_ns = split_ns.max((plants[0].e_ns - plants[1].e_ns).abs());
+        }
+    }
+    (worst_us, split_ns)
+}
+
+/// dsync#251: the phase stays under 50 µs while the rate of a new grandmaster keeps moving, and
+/// two followers on one PC stay within 1 µs. The excursion boost was shut out for the 420 s of the
+/// change's own boost, whose return to the normal gains left the line standing at `ρ / K_I`.
+#[test]
+fn a_new_grandmaster_whose_rate_keeps_moving_stays_within_50_us_251() {
+    let mut fails = Vec::new();
+    for (name, profile) in HANDOVER_LINES {
+        for jitter_us in [5.0, 10.0, 20.0] {
+            let (mut worst, mut split) = (0.0f64, 0.0f64);
+            for sign in [1.0, -1.0] {
+                for seed in 1..=8u64 {
+                    let (w, s) = handover_run(profile, sign, jitter_us, seed);
+                    worst = worst.max(w);
+                    split = split.max(s);
+                }
+            }
+            let line = format!("{name} ±{jitter_us}: worst {worst:.1} µs, split {split:.0} ns");
+            eprintln!("dsync#251 {line}");
+            if worst >= 50.0 || split > 1_000.0 {
+                fails.push(line);
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// dsync#251: a new grandmaster whose rate is off by a few ppm and then rests starts no excursion
+/// boost. What the unknown rate leaves until the change's fits have measured it is retired along
+/// the pull; the detector read it as an excursion of the plain PI. (A rate off by less than the
+/// fits re-seed for, ~1 ppm, is left to the PI and may start one: that is what the boost is for.)
+#[test]
+fn a_new_grandmaster_with_a_steady_rate_starts_no_excursion_boost_251() {
+    let (mut runs, mut boosted) = (0, Vec::new());
+    for dt in [DT, DANTE_DT] {
+        for jitter_us in [5.0, 10.0, 20.0] {
+            for ppm in [3.0, -3.0, 5.0, -5.0, 8.0, -8.0] {
+                for seed in 1..=16u64 {
+                    let mut jitter = Jitter::new(seed * 7919 + 5, jitter_us);
+                    let mut c = PhaseLockCore::new();
+                    let osc0 = -3.8;
+                    let mut p = Plant::new(osc0, -osc0);
+                    let settle = (900.0 / dt) as usize;
+                    let mut level = 0.0f64;
+                    for n in 0..settle + (900.0 / dt) as usize {
+                        if n == settle {
+                            c.request_rebase();
+                            p.osc_ppm = osc0 + ppm;
+                        }
+                        let e = D + (p.e_ns + jitter.next()).round() as i64;
+                        let out = c.on_window(e, true, -osc0, dt);
+                        p.advance(out.freq_ppm.expect("engaged"), dt);
+                        level = level.max(c.excursion_level());
+                    }
+                    runs += 1;
+                    if level > 0.0 {
+                        boosted.push(format!(
+                            "dt {dt} ±{jitter_us} {ppm} ppm seed {seed}: {level:.2}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("dsync#251 steady: {} of {runs} runs boosted", boosted.len());
+    assert!(boosted.is_empty(), "{boosted:#?}");
+}
