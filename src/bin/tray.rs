@@ -2,8 +2,9 @@
 
 //! `dsync-tray`: the clock-state icon in the system tray (Windows and Linux).
 //!
-//! Both platforms draw the shared view of `dsync::tray_view` (icon colour, pulse
-//! ring, menu text); only the shell differs. Built with the `tray` feature:
+//! The icon, its lock and its loop are `wstack-tray`'s (dsync#249), the picture, the texts and the
+//! notifications are `dsync::tray_view`'s. Here is what is left: the menu, where the status is read,
+//! and what a line of the menu does. Built with the `tray` feature:
 //! `cargo build --release --features tray --bin dsync-tray`.
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -11,816 +12,455 @@ fn main() {
     println!("dsync-tray runs on Windows and Linux only.");
 }
 
-/// The Linux tray (dsync#132): a gtk main loop hosts the `tray-icon` indicator
-/// (libayatana-appindicator, which falls back to an XEmbed status icon when no
-/// StatusNotifier host runs, e.g. tint2). A poller thread GETs the daemon's
-/// `127.0.0.1:8898/status` once a second; a 250 ms glib timeout applies the newest
-/// reading and handles the menu. No notifications: the Linux daemon `notify-send`s
-/// the NO PTP CLOCK alarm itself (dsync#114).
-#[cfg(target_os = "linux")]
-mod linux_app {
-    use dsync::tray_view::{self, IconSpec, TrayState, TrayStatus};
-    use gtk::glib;
-    use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-    use std::sync::mpsc;
-    use std::time::Duration;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+#[cfg(any(windows, target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    app::main()
+}
 
-    /// How often the poller reads the status (and the bound of each read).
-    const POLL_INTERVAL: Duration = Duration::from_secs(1);
-    /// How often the gtk thread applies the newest reading and the menu events.
-    const UI_TICK: Duration = Duration::from_millis(250);
+#[cfg(any(windows, target_os = "linux"))]
+mod app {
+    #[cfg(target_os = "linux")]
+    use super::linux as system;
+    #[cfg(windows)]
+    use super::windows as system;
+    use dsync::tray_view::{self, Action, IconSpec, TrayStatus, TrayTexts};
+    use std::ops::ControlFlow;
+    use std::process::ExitCode;
+    use wstack_tray::{Ended, Line, Picture, Shown, Tray};
 
-    /// Take the per-user single-instance lock: an exclusive non-blocking `flock` on
-    /// the lock file (never through a symlink), held for the process lifetime by the
-    /// returned `File`. `None` when another tray already holds it (a normal exit 0); a
-    /// lock file that cannot be opened ends the process with exit 1.
-    fn single_instance_lock() -> Option<File> {
-        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
-        let path = tray_view::lock_file_path(xdg.as_deref(), uid);
-        let file = match OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-        {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!(
-                    "dsync-tray: cannot open lock file {}: {}",
-                    path.display(),
-                    e
-                );
-                std::process::exit(1);
-            }
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    /// One icon of this name runs in a session. On Linux it is also the name of the lock file, the
+    /// one that the icon before 2.0 took.
+    const NAME: &str = "dsync-tray";
+
+    /// The three status lines, on Windows the service's actions, and Quit.
+    fn menu(
+        texts: &TrayTexts,
+        is_running: bool,
+        upgrade: Option<&str>,
+        has_actions: bool,
+    ) -> Vec<Line<Action>> {
+        let does = |text: &str, action| Line::Does(text.to_string(), action);
+        let mut menu = vec![
+            Line::Text(texts.status_line.clone()),
+            Line::Text(texts.mode_line.clone()),
+            Line::Text(texts.gm_line.clone()),
+            Line::Gap,
+        ];
+        if has_actions {
+            menu.extend(if is_running {
+                [
+                    does("Restart Service", Action::RestartService),
+                    does("Stop Service", Action::StopService),
+                ]
+            } else {
+                [
+                    Line::Text("Restart Service".to_string()),
+                    does("Start Service", Action::StartService),
+                ]
+            });
+            menu.extend([
+                Line::Gap,
+                does("Open Log File", Action::OpenLogFile),
+                does("View Live Log", Action::ViewLiveLog),
+                does("Edit Configuration", Action::EditConfiguration),
+                Line::Gap,
+                match upgrade {
+                    Some(version) => does(&format!("Upgrade to {}", version), Action::Upgrade),
+                    None => does("Check for Updates...", Action::Upgrade),
+                },
+                Line::Gap,
+            ]);
+        }
+        menu.push(does("Quit", Action::Quit));
+        menu
+    }
+
+    /// The ring in steps of a twentieth: the drift is never quite still, and each other picture is
+    /// drawn anew by the system.
+    fn picture(spec: &IconSpec) -> Picture {
+        let spec = IconSpec {
+            pulse: (spec.pulse * 20.0).round() / 20.0,
+            ..*spec
         };
-        // SAFETY: flock on a file descriptor this process owns and keeps open.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            Some(file)
-        } else {
-            eprintln!("dsync-tray: another instance is running, exiting");
-            None
+        Picture::rgba(tray_view::ICON_SIZE, tray_view::render_icon_rgba(&spec))
+    }
+
+    /// Until the first reading. The service is taken to run: that is what a tray finds.
+    fn connecting() -> Shown<Action> {
+        let texts = tray_view::connecting_texts(VERSION);
+        Shown {
+            picture: picture(&IconSpec::connecting()),
+            menu: menu(&texts, true, None, cfg!(windows)),
+            over: texts.tooltip,
         }
     }
 
-    fn icon_from_spec(spec: &IconSpec) -> Icon {
-        Icon::from_rgba(
-            tray_view::render_icon_rgba(spec),
-            tray_view::ICON_SIZE,
-            tray_view::ICON_SIZE,
-        )
-        .expect("a 32x32 RGBA buffer is a valid icon")
-    }
-
-    /// The tray and its read-only menu lines, owned by the gtk thread.
-    struct Ui {
-        tray: TrayIcon,
-        status_i: MenuItem,
-        mode_i: MenuItem,
-        gm_i: MenuItem,
-        shown: IconSpec,
-        state: Option<TrayState>,
-        version: &'static str,
-    }
-
-    impl Ui {
-        /// Show one reading (`None` = the daemon did not answer: offline).
-        fn apply(&mut self, status: Option<&TrayStatus>) {
-            let spec = tray_view::icon_spec(status, false);
-            if !spec.same_look(&self.shown) {
-                if let Err(e) = self.tray.set_icon(Some(icon_from_spec(&spec))) {
-                    eprintln!("dsync-tray: set_icon failed: {}", e);
-                }
-                self.shown = spec;
-            }
-            let texts = match status {
-                Some(s) => tray_view::status_texts(s, self.version),
-                None => tray_view::offline_texts(self.version),
-            };
-            let state = tray_view::tray_state(status);
-            if self.state != Some(state) {
-                eprintln!(
-                    "dsync-tray: {} -> {} ({})",
-                    self.state.map(TrayState::label).unwrap_or("START"),
-                    state.label(),
-                    texts.status_line
-                );
-                self.state = Some(state);
-            }
-            // tray-icon 0.14's appindicator backend has no tooltip (a no-op today); kept so
-            // a backend that gains one shows the Windows tooltip text.
-            let _ = self.tray.set_tooltip(Some(texts.tooltip));
-            self.status_i.set_text(texts.status_line);
-            self.mode_i.set_text(texts.mode_line);
-            self.gm_i.set_text(texts.gm_line);
-        }
-    }
-
-    pub fn main() {
-        let _lock = match single_instance_lock() {
-            Some(lock) => lock,
-            None => return,
+    /// One reading (`None` = the daemon does not answer) and the newer version, if there is one.
+    pub fn shown(status: Option<&TrayStatus>, upgrade: Option<&str>) -> Shown<Action> {
+        let texts = match status {
+            Some(status) => tray_view::status_texts(status, VERSION),
+            None => tray_view::offline_texts(VERSION),
         };
-
-        if let Err(e) = gtk::init() {
-            eprintln!(
-                "dsync-tray: gtk init failed (no X session / DISPLAY?): {}",
-                e
-            );
-            std::process::exit(1);
+        Shown {
+            picture: picture(&tray_view::icon_spec(status, upgrade.is_some())),
+            menu: menu(&texts, status.is_some(), upgrade, cfg!(windows)),
+            over: texts.tooltip,
         }
+    }
 
-        let version = env!("CARGO_PKG_VERSION");
-        let status_i = MenuItem::new("Status: Connecting...", false, None);
-        let mode_i = MenuItem::new("Mode: --", false, None);
-        let gm_i = MenuItem::new("PTP Master: --", false, None);
-        let quit_i = MenuItem::new("Quit", true, None);
-
-        let menu = Menu::new();
-        let separator = PredefinedMenuItem::separator();
-        if let Err(e) = menu.append_items(&[&status_i, &mode_i, &gm_i, &separator, &quit_i]) {
-            eprintln!("dsync-tray: building the menu failed: {}", e);
-            std::process::exit(1);
-        }
-
-        let connecting = IconSpec::connecting();
-        let tray = match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip(format!("dsync v{} - Connecting...", version))
-            .with_icon(icon_from_spec(&connecting))
-            .build()
-        {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("dsync-tray: creating the tray icon failed: {}", e);
-                std::process::exit(1);
-            }
-        };
-
+    pub fn main() -> ExitCode {
+        let filter = env_logger::Env::default().default_filter_or("info");
+        env_logger::Builder::from_env(filter).init();
         // The daemon's own config names a non-default `http_status.port`.
         let config = std::fs::read_to_string(tray_view::config_path()).ok();
         let endpoint = tray_view::status_endpoint_from_config(config.as_deref());
-        eprintln!(
-            "dsync-tray: v{} polling http://{}/status",
-            version, endpoint
-        );
-        let (tx, rx) = mpsc::channel::<Option<TrayStatus>>();
-        std::thread::spawn(move || loop {
-            let reading = tray_view::fetch_status(endpoint, POLL_INTERVAL);
-            if tx.send(reading).is_err() {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        });
+        log::info!("v{}, the service's page is http://{}", VERSION, endpoint);
 
-        let mut ui = Ui {
-            tray,
-            status_i,
-            mode_i,
-            gm_i,
-            shown: connecting,
-            state: None,
-            version,
+        let does = move |action: Action| {
+            log::info!("chosen: {:?}", action);
+            let sent = tray_view::report_click(action, endpoint);
+            if action != Action::Quit {
+                system::does(action);
+                return ControlFlow::Continue(());
+            }
+            // The click is sent before the process ends (bounded by its timeouts).
+            if let Some(sent) = sent {
+                let _ = sent.join();
+            }
+            ControlFlow::Break(())
         };
-        let quit_id = quit_i.id().clone();
-        // dsync#228: the clickable item under its stable usage id.
-        let mut usage = tray_view::UsageControls::default();
-        if let Err(e) = usage.register(quit_id.as_ref(), tray_view::controls::QUIT) {
-            eprintln!("dsync-tray: {}", e);
+        let tray = Tray::new(NAME, connecting()).title("dsync");
+        match tray.run(system::look(endpoint), does) {
+            Ok(Ended::ThereIsOne) => {
+                log::info!("another instance is running");
+                ExitCode::SUCCESS
+            }
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                log::error!("no icon: {}", e);
+                ExitCode::FAILURE
+            }
         }
-        let menu_events = MenuEvent::receiver();
+    }
 
-        glib::timeout_add_local(UI_TICK, move || {
-            // Only the newest reading matters.
-            let mut newest = None;
-            while let Ok(reading) = rx.try_recv() {
-                newest = Some(reading);
-            }
-            if let Some(reading) = newest {
-                ui.apply(reading.as_ref());
-            }
-            while let Ok(event) = menu_events.try_recv() {
-                let sent = tray_view::report_click(&usage, event.id.as_ref(), endpoint);
-                if event.id == quit_id {
-                    // The click is sent before the process ends (bounded by its timeouts).
-                    if let Some(h) = sent {
-                        let _ = h.join();
-                    }
-                    eprintln!("dsync-tray: quit");
-                    gtk::main_quit();
-                    return glib::ControlFlow::Break;
-                }
-            }
-            glib::ControlFlow::Continue
-        });
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
-        gtk::main();
+        fn words(menu: &[Line<Action>]) -> Vec<String> {
+            let word = |line: &Line<Action>| match line {
+                Line::Text(text) => format!("({text})"),
+                Line::Gap => "-".to_string(),
+                Line::Does(text, action) => format!("{text} = {action:?}"),
+                other => panic!("not in dsync's menu: {other:?}"),
+            };
+            menu.iter().map(word).collect()
+        }
+
+        fn locked() -> TrayStatus {
+            TrayStatus {
+                mode: "NANO".to_string(),
+                is_locked: true,
+                gm_source_ip: Some([10, 0, 0, 7].into()),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_running_service_can_be_restarted_and_stopped() {
+            let texts = tray_view::status_texts(&locked(), VERSION);
+            assert_eq!(
+                words(&menu(&texts, true, None, true)),
+                [
+                    "(NANO | Drift: +0.0us/s)",
+                    "(Mode: NANO | Adj: +0.0ppm)",
+                    "(PTP Master: 10.0.0.7)",
+                    "-",
+                    "Restart Service = RestartService",
+                    "Stop Service = StopService",
+                    "-",
+                    "Open Log File = OpenLogFile",
+                    "View Live Log = ViewLiveLog",
+                    "Edit Configuration = EditConfiguration",
+                    "-",
+                    "Check for Updates... = Upgrade",
+                    "-",
+                    "Quit = Quit",
+                ]
+            );
+        }
+
+        #[test]
+        fn a_stopped_service_can_only_be_started_and_the_menu_keeps_its_shape() {
+            let on = menu(&tray_view::status_texts(&locked(), "2"), true, None, true);
+            let off = menu(&tray_view::offline_texts("2"), false, Some("v3.0.0"), true);
+            let words = words(&off);
+            assert_eq!(words[0], "(Service Offline)");
+            assert_eq!(
+                words[4..6],
+                ["(Restart Service)", "Start Service = StartService"]
+            );
+            assert_eq!(words[11], "Upgrade to v3.0.0 = Upgrade");
+            assert_eq!(on.len(), off.len());
+        }
+
+        #[test]
+        fn a_menu_without_actions_has_the_status_and_quit() {
+            let texts = tray_view::offline_texts("2");
+            assert_eq!(
+                words(&menu(&texts, false, None, false)),
+                [
+                    "(Service Offline)",
+                    "(--)",
+                    "(PTP Master: --)",
+                    "-",
+                    "Quit = Quit"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_drift_that_hardly_moves_keeps_the_picture() {
+            let ring = |pulse| {
+                picture(&IconSpec {
+                    pulse,
+                    ..IconSpec::plain(tray_view::RGB_NANO)
+                })
+            };
+            assert_eq!(ring(0.21), ring(0.19));
+            assert_ne!(ring(0.20), ring(0.30));
+            assert_eq!(ring(0.02), ring(0.0));
+        }
+
+        #[test]
+        fn a_daemon_that_does_not_answer_is_the_red_icon() {
+            let offline = shown(None, None);
+            assert_eq!(
+                offline.picture,
+                picture(&IconSpec::plain(tray_view::RGB_OFFLINE))
+            );
+            assert_eq!(offline.over, format!("dsync v{VERSION}\nService Offline"));
+            assert_ne!(shown(Some(&locked()), None).picture, offline.picture);
+            assert_ne!(shown(None, Some("v3.0.0")).picture, offline.picture);
+        }
     }
 }
 
+/// Linux: the status over HTTP and no actions. No notifications either: the Linux daemon
+/// `notify-send`s the NO PTP CLOCK alarm itself (dsync#114).
 #[cfg(target_os = "linux")]
-fn main() {
-    linux_app::main();
+mod linux {
+    use dsync::tray_view::{self, Action};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use wstack_tray::Shown;
+
+    /// How long one reading may take.
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    pub fn look(endpoint: SocketAddr) -> impl FnMut() -> Shown<Action> + Send + 'static {
+        let mut before = None;
+        move || {
+            let status = tray_view::fetch_status(endpoint, PATIENCE);
+            let state = tray_view::tray_state(status.as_ref());
+            if before.replace(state) != Some(state) {
+                log::info!("the clock is {}", state.label());
+            }
+            super::app::shown(status.as_ref(), None)
+        }
+    }
+
+    pub fn does(action: Action) {
+        log::warn!("{:?} is not in the menu of Linux", action);
+    }
 }
 
+/// Windows: the status over the named pipe, notifications, the look for a new version, and the
+/// actions of the service.
 #[cfg(windows)]
-mod app {
+mod windows {
+    use dsync::tray_view::{self, Action, Notices, TrayStatus};
     use serde::Deserialize;
-    use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::net::SocketAddr;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
-    // dsync#114: the alarm title is the lib's, so the tray balloon and the daemon
-    // log/notify-send stay byte-for-byte the same text.
-    use dsync::clock_alarm::CLOCK_ALARM_TITLE;
-    // dsync#132: the status view, icon, texts and alarm cadence are shared with
-    // the Linux tray.
-    use dsync::tray_view::{self, AlarmAction, ClockAlarmCadence, IconSpec, TrayStatus};
-    use tokio::io::AsyncReadExt;
-    use tokio::net::windows::named_pipe::ClientOptions;
-    use tray_icon::{
-        menu::{Menu, MenuEvent, MenuItem},
-        Icon, TrayIconBuilder,
-    };
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use winit::event::Event;
-    use winit::event_loop::{ControlFlow, EventLoopBuilder};
     use winrt_notification::{Sound, Toast};
+    use wstack_tray::Shown;
 
-    // ========================================================================
-    // SINGLE INSTANCE CHECK - Prevent multiple tray apps
-    // ========================================================================
+    const RELEASE: &str = "https://api.github.com/repos/zbynekdrlik/dsync/releases/latest";
+    const FIRST_CHECK: Duration = Duration::from_secs(10);
+    const NEXT_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
 
-    struct SingleInstanceGuard {
-        _handle: HANDLE,
+    /// The daemon writes one status to whoever opens the pipe, closes it and opens the next one: a
+    /// tray that comes in between, such as one of another session, tries again.
+    const TRIES: u32 = 5;
+    const NEXT_TRY: Duration = Duration::from_millis(30);
+    /// `SECURITY_IDENTIFICATION`: whoever has the pipe may ask who reads it, not act as the user.
+    const IDENTIFICATION: u32 = 0x0001_0000;
+
+    fn read_status() -> io::Result<TrayStatus> {
+        let mut tried = 1;
+        loop {
+            match read_once() {
+                Err(_) if tried < TRIES => std::thread::sleep(NEXT_TRY),
+                read => return read,
+            }
+            tried += 1;
+        }
     }
 
-    impl SingleInstanceGuard {
-        /// Try to acquire single-instance lock. Returns None if another instance is running.
-        fn try_acquire() -> Option<Self> {
-            unsafe {
-                let mutex_name: Vec<u16> = "Global\\DsyncTrayMutex\0".encode_utf16().collect();
-                let handle = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()));
+    fn read_once() -> io::Result<TrayStatus> {
+        let mut pipe = File::options()
+            .read(true)
+            .security_qos_flags(IDENTIFICATION)
+            .open(r"\\.\pipe\dsync")?;
+        let mut length = [0; 4];
+        pipe.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length > tray_view::MAX_RESPONSE_BYTES {
+            return Err(io::Error::other(format!("a status of {} bytes", length)));
+        }
+        let mut json = vec![0; length];
+        pipe.read_exact(&mut json)?;
+        Ok(serde_json::from_slice(&json)?)
+    }
 
-                match handle {
-                    Ok(h) => {
-                        // Check if mutex already existed
-                        if let Err(e) = GetLastError() {
-                            if e.code() == ERROR_ALREADY_EXISTS.to_hresult() {
-                                // Another instance is running - close handle and return None
-                                let _ = CloseHandle(h);
-                                return None;
-                            }
-                        }
-                        Some(SingleInstanceGuard { _handle: h })
+    fn notify(title: &str, text: &str) {
+        let toast = Toast::new(Toast::POWERSHELL_APP_ID);
+        let toast = toast.title(title).text1(text).sound(Some(Sound::Default));
+        if let Err(e) = toast.show() {
+            log::warn!("not shown: {} ({})", text, e);
+        }
+    }
+
+    pub fn look(_: SocketAddr) -> impl FnMut() -> Shown<Action> + Send + 'static {
+        let newer = Arc::new(OnceLock::new());
+        let found = Arc::clone(&newer);
+        std::thread::spawn(move || {
+            std::thread::sleep(FIRST_CHECK);
+            loop {
+                match latest_version() {
+                    Ok(latest) if is_newer(env!("CARGO_PKG_VERSION"), &latest) => {
+                        notify("dsync", &format!("New version {} available", latest));
+                        let _ = found.set(latest);
+                        return;
                     }
-                    Err(_) => None,
+                    Ok(_) => {}
+                    Err(e) => log::warn!("the newest version is not known: {}", e),
+                }
+                std::thread::sleep(NEXT_CHECK);
+            }
+        });
+        let (mut notices, mut is_answering) = (Notices::default(), true);
+        move || {
+            let read = read_status();
+            if is_answering != read.is_ok() {
+                is_answering = read.is_ok();
+                match &read {
+                    Ok(_) => log::info!("the service answers"),
+                    Err(e) => log::warn!("the service does not answer: {}", e),
                 }
             }
-        }
-    }
-
-    impl Drop for SingleInstanceGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self._handle);
+            let status = read.ok();
+            for notice in notices.read(status.as_ref(), Instant::now()) {
+                notify(notice.title, &notice.text);
             }
+            super::app::shown(status.as_ref(), newer.get().map(String::as_str))
         }
     }
 
-    // ========================================================================
-    // GITHUB RELEASE - For version check
-    // ========================================================================
-
-    #[derive(Deserialize, Debug)]
-    struct GitHubRelease {
+    #[derive(Deserialize)]
+    struct Release {
         tag_name: String,
     }
 
-    /// Parse version string (e.g., "v1.6.4" or "1.6.4") into comparable tuple
-    fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
-        let v = version.trim_start_matches('v');
-        let parts: Vec<&str> = v.split('.').collect();
-        if parts.len() >= 3 {
-            Some((
-                parts[0].parse().ok()?,
-                parts[1].parse().ok()?,
-                parts[2].parse().ok()?,
-            ))
-        } else {
-            None
-        }
-    }
-
-    /// Compare versions, returns true if remote is newer than local
-    fn is_newer_version(local: &str, remote: &str) -> bool {
-        match (parse_version(local), parse_version(remote)) {
-            (Some(l), Some(r)) => r > l,
-            _ => false,
-        }
-    }
-
-    #[derive(Debug)]
-    enum AppEvent {
-        Update(TrayStatus),
-        Offline,
-        NewVersionAvailable(String),
-    }
-
-    // ========================================================================
-    // TOAST NOTIFICATIONS
-    // ========================================================================
-
-    /// Show a Windows toast notification
-    fn show_notification(title: &str, message: &str) {
-        let _ = Toast::new(Toast::POWERSHELL_APP_ID)
-            .title(title)
-            .text1(message)
-            .sound(Some(Sound::Default))
-            .show();
-    }
-
-    // ========================================================================
-    // VERSION CHECK - GitHub API
-    // ========================================================================
-
-    const GITHUB_API_URL: &str = "https://api.github.com/repos/zbynekdrlik/dsync/releases/latest";
-
-    /// Fetch the latest version from GitHub releases
-    async fn check_latest_version() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let client = reqwest::Client::builder()
-            .user_agent("dsync-tray")
-            .timeout(Duration::from_secs(10))
+    fn latest_version() -> Result<String, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()?;
-
-        let response = client.get(GITHUB_API_URL).send().await?;
-        let release: GitHubRelease = response.json().await?;
+        let release = runtime.block_on(async {
+            let client = reqwest::Client::builder()
+                .user_agent("dsync-tray")
+                .timeout(Duration::from_secs(10))
+                .build()?;
+            client.get(RELEASE).send().await?.json::<Release>().await
+        })?;
         Ok(release.tag_name)
     }
 
-    /// Track previous state for detecting transitions
-    #[derive(Default)]
-    struct NotificationState {
-        was_locked: bool,
-        was_nano: bool,
-        was_online: bool,
-        was_ptp_offline: bool,
-        was_ntp_failed: bool,
-        first_update: bool,
-        // dsync#114: per-cadence clock-alarm balloon tracking.
-        clock_alarm: ClockAlarmCadence,
+    /// `v1.2.3` or `1.2.3` as numbers.
+    fn parts(version: &str) -> Option<[u32; 3]> {
+        let mut parts = version.trim_start_matches('v').split('.');
+        let mut next = || parts.next()?.parse().ok();
+        Some([next()?, next()?, next()?])
     }
 
-    /// The tray icon for a spec from the shared view (dsync#132).
-    fn icon_from_spec(spec: &IconSpec) -> Icon {
-        Icon::from_rgba(
-            tray_view::render_icon_rgba(spec),
-            tray_view::ICON_SIZE,
-            tray_view::ICON_SIZE,
-        )
-        .unwrap()
+    fn is_newer(own: &str, other: &str) -> bool {
+        matches!((parts(own), parts(other)), (Some(own), Some(other)) if other > own)
     }
 
-    // ========================================================================
-    // MAIN APPLICATION
-    // ========================================================================
-
-    pub fn main() {
-        // Single-instance check - exit silently if another instance is running
-        let _guard = match SingleInstanceGuard::try_acquire() {
-            Some(guard) => guard,
-            None => {
-                // Another instance is already running - exit silently
-                return;
+    pub fn does(action: Action) {
+        let mut command = match action {
+            Action::RestartService => elevated("'-Command','Restart-Service dsync -Force'"),
+            Action::StopService => elevated("'-Command','Stop-Service dsync -Force'"),
+            Action::StartService => elevated("'-Command','Start-Service dsync'"),
+            Action::OpenLogFile => notepad(tray_view::log_path()),
+            Action::EditConfiguration => notepad(tray_view::config_path()),
+            Action::ViewLiveLog => {
+                let log = tray_view::log_path();
+                let mut command = Command::new("powershell.exe");
+                command.args(["-NoExit", "-Command"]);
+                command.arg(format!("Get-Content '{}' -Tail 20 -Wait", log.display()));
+                command
             }
+            // Downloads and runs the installer of the newest release.
+            Action::Upgrade => elevated(
+                "'-NoExit','-Command','irm https://raw.githubusercontent.com/zbynekdrlik/dsync/master/install.ps1 | iex'",
+            ),
+            Action::Quit => return,
         };
-
-        let event_loop = EventLoopBuilder::<AppEvent>::with_user_event()
-            .build()
-            .unwrap();
-        let proxy = event_loop.create_proxy();
-
-        // ====================================================================
-        // MENU ITEMS
-        // ====================================================================
-
-        let status_i = MenuItem::new("Status: Connecting...", false, None);
-        let mode_i = MenuItem::new("Mode: --", false, None);
-        let gm_ip_i = MenuItem::new("PTP Master: --", false, None);
-
-        // Service control
-        let restart_i = MenuItem::new("Restart Service", true, None);
-        let start_stop_i = MenuItem::new("Stop Service", true, None);
-
-        // Utilities
-        let log_i = MenuItem::new("Open Log File", true, None);
-        let live_log_i = MenuItem::new("View Live Log", true, None);
-        let config_i = MenuItem::new("Edit Configuration", true, None);
-
-        // Upgrade - disabled until new version detected
-        let upgrade_i = MenuItem::new("Check for Updates...", true, None);
-
-        let quit_i = MenuItem::new("Quit", true, None);
-
-        let menu = Menu::new();
-        menu.append(&status_i).unwrap();
-        menu.append(&mode_i).unwrap();
-        menu.append(&gm_ip_i).unwrap();
-        menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
-            .unwrap();
-        menu.append(&restart_i).unwrap();
-        menu.append(&start_stop_i).unwrap();
-        menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
-            .unwrap();
-        menu.append(&log_i).unwrap();
-        menu.append(&live_log_i).unwrap();
-        menu.append(&config_i).unwrap();
-        menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
-            .unwrap();
-        menu.append(&upgrade_i).unwrap();
-        menu.append(&tray_icon::menu::PredefinedMenuItem::separator())
-            .unwrap();
-        menu.append(&quit_i).unwrap();
-
-        // dsync#228: every clickable item under its stable usage id (the fleet's UI-usage rule).
-        let mut usage = tray_view::UsageControls::default();
-        for (item, control) in [
-            (&restart_i, tray_view::controls::RESTART_SERVICE),
-            (&start_stop_i, tray_view::controls::START_STOP_SERVICE),
-            (&log_i, tray_view::controls::OPEN_LOG_FILE),
-            (&live_log_i, tray_view::controls::VIEW_LIVE_LOG),
-            (&config_i, tray_view::controls::EDIT_CONFIGURATION),
-            (&upgrade_i, tray_view::controls::CHECK_FOR_UPDATES),
-            (&quit_i, tray_view::controls::QUIT),
-        ] {
-            if let Err(e) = usage.register(item.id().as_ref(), control) {
-                eprintln!("dsync-tray: {}", e);
-            }
+        if let Err(e) = command.spawn() {
+            log::error!("{:?} did not start: {}", action, e);
         }
-        let usage_addr = tray_view::status_endpoint_from_config(
-            std::fs::read_to_string(tray_view::config_path())
-                .ok()
-                .as_deref(),
-        );
-
-        // Colors (Flat UI / Bootstrap-style)
-        // Yellow (acquiring) until the first status arrives.
-        let yellow_icon = icon_from_spec(&IconSpec::connecting());
-
-        // Wrap in RefCell so we can explicitly drop it on exit to clean up tray icon
-        let tray_icon = RefCell::new(Some(
-            TrayIconBuilder::new()
-                .with_menu(Box::new(menu.clone()))
-                .with_tooltip("dsync - Connecting...")
-                .with_icon(yellow_icon.clone())
-                .build()
-                .unwrap(),
-        ));
-
-        // Spawn status poller thread
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-
-            rt.block_on(async move {
-                loop {
-                    // Server pipe is outbound-only (Server -> Client).
-                    // We must open as read-only, otherwise we get ACCESS_DENIED.
-                    match ClientOptions::new()
-                        .write(false)
-                        .read(true)
-                        .open(r"\\.\pipe\dsync")
-                    {
-                        Ok(mut client) => {
-                            loop {
-                                let mut len_buf = [0u8; 4];
-                                if client.read_exact(&mut len_buf).await.is_err() {
-                                    break;
-                                }
-                                let len = u32::from_le_bytes(len_buf) as usize;
-                                let mut buf = vec![0u8; len];
-                                if client.read_exact(&mut buf).await.is_err() {
-                                    break;
-                                }
-
-                                match serde_json::from_slice::<TrayStatus>(&buf) {
-                                    Ok(status) => {
-                                        let _ = proxy.send_event(AppEvent::Update(status));
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "Failed to parse IPC status: {} (len={})",
-                                            e,
-                                            buf.len()
-                                        );
-                                    }
-                                }
-                            }
-                            // Connection closed by server (one-shot). Sleep before reconnecting to prevent UI freeze.
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                        Err(_) => {
-                            let _ = proxy.send_event(AppEvent::Offline);
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                        }
-                    }
-                }
-            });
-        });
-
-        // ====================================================================
-        // VERSION CHECK - Periodic check for updates
-        // ====================================================================
-        let version_proxy = event_loop.create_proxy();
-        let current_version = env!("CARGO_PKG_VERSION").to_string();
-        let update_available = Arc::new(AtomicBool::new(false));
-        let update_available_clone = update_available.clone();
-
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-
-            rt.block_on(async move {
-                // Initial delay before first check (10 seconds after startup)
-                tokio::time::sleep(Duration::from_secs(10)).await;
-
-                loop {
-                    // Check for new version
-                    match check_latest_version().await {
-                        Ok(latest) => {
-                            if is_newer_version(&current_version, &latest) {
-                                // Only notify if we haven't already
-                                if !update_available_clone.load(Ordering::Relaxed) {
-                                    update_available_clone.store(true, Ordering::Relaxed);
-                                    let _ = version_proxy
-                                        .send_event(AppEvent::NewVersionAvailable(latest));
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Silently ignore version check failures
-                        }
-                    }
-
-                    // Check every 6 hours
-                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
-                }
-            });
-        });
-
-        let menu_channel = MenuEvent::receiver();
-        let version = env!("CARGO_PKG_VERSION");
-
-        // Track state for notifications
-        let notification_state = RefCell::new(NotificationState {
-            was_locked: false,
-            was_nano: false,
-            was_online: false,
-            was_ptp_offline: false,
-            was_ntp_failed: false,
-            first_update: true,
-            clock_alarm: ClockAlarmCadence::new(),
-        });
-
-        event_loop.run(move |event, elwt| {
-            elwt.set_control_flow(ControlFlow::Wait);
-
-            match event {
-                Event::UserEvent(app_event) => {
-                    match app_event {
-                        AppEvent::Update(status) => {
-                            // ================================================
-                            // NOTIFICATIONS - Detect state transitions
-                            // ================================================
-                            {
-                                let mut state = notification_state.borrow_mut();
-
-                                let is_nano = status.mode == "NANO";
-                                let is_ptp_offline = status.mode == "NTP-only";
-
-                                // Check for state changes (skip first update)
-                                if !state.first_update {
-                                    // NTP failure transitions (critical)
-                                    if status.ntp_failed && !state.was_ntp_failed {
-                                        // #68: ntp_failed now covers BOTH an
-                                        // unreachable upstream AND no fresh
-                                        // measurement inside the staleness
-                                        // window (a node that stopped querying
-                                        // at all). "Server unreachable" was
-                                        // simply false in the second case.
-                                        show_notification(
-                                            "dsync",
-                                            "UTC alignment stale - NTP not tracking"
-                                        );
-                                    } else if !status.ntp_failed && state.was_ntp_failed {
-                                        show_notification(
-                                            "dsync",
-                                            "UTC alignment restored"
-                                        );
-                                    }
-                                    // PTP offline transitions (highest priority)
-                                    else if is_ptp_offline && !state.was_ptp_offline {
-                                        show_notification(
-                                            "dsync",
-                                            "PTP offline - running NTP-only sync"
-                                        );
-                                    } else if !is_ptp_offline && state.was_ptp_offline {
-                                        show_notification(
-                                            "dsync",
-                                            tray_view::offline_ended_message(&status)
-                                        );
-                                    }
-                                    // NANO mode and lock state transitions: icon color change is sufficient,
-                                    // no toast notifications needed
-
-                                    // Service came online
-                                    if !state.was_online {
-                                        show_notification(
-                                            "dsync",
-                                            "Service connected"
-                                        );
-                                    }
-                                }
-
-                                state.was_locked = status.is_locked;
-                                state.was_nano = is_nano;
-                                state.was_ptp_offline = is_ptp_offline;
-                                state.was_ntp_failed = status.ntp_failed;
-                                state.was_online = true;
-                                state.first_update = false;
-                            }
-
-                            // ================================================
-                            // #114: loud, repeating NO-PTP-CLOCK balloon.
-                            // Windows can't toast from the session-0 service, so
-                            // the tray raises the per-cadence balloon here from
-                            // the /status.clock_alarm field.
-                            // ================================================
-                            {
-                                let mut state = notification_state.borrow_mut();
-                                match state.clock_alarm.decide(
-                                    &status.clock_alarm,
-                                    status.clock_alarm_interval_s,
-                                    Instant::now(),
-                                ) {
-                                    AlarmAction::Raise(message) => {
-                                        show_notification(CLOCK_ALARM_TITLE, &message)
-                                    }
-                                    AlarmAction::Cleared => {
-                                        // Alarm just cleared — one reassuring toast.
-                                        show_notification(
-                                            "dsync",
-                                            tray_view::CLOCK_RESTORED_MESSAGE,
-                                        )
-                                    }
-                                    AlarmAction::Quiet => {}
-                                }
-                            }
-
-                            // ================================================
-                            // ICON + TEXT - the shared view (dsync#132)
-                            // ================================================
-                            let has_update = update_available.load(Ordering::Relaxed);
-                            let icon = icon_from_spec(&tray_view::icon_spec(Some(&status), has_update));
-                            let texts = tray_view::status_texts(&status, version);
-                            let tooltip = texts.tooltip;
-                            let status_text = texts.status_line;
-                            let mode_text = texts.mode_line;
-                            let gm_ip_text = texts.gm_line;
-
-                            if let Some(ref ti) = *tray_icon.borrow() {
-                                let _ = ti.set_icon(Some(icon));
-                                let _ = ti.set_tooltip(Some(tooltip));
-                            }
-                            status_i.set_text(status_text);
-                            mode_i.set_text(mode_text);
-                            gm_ip_i.set_text(gm_ip_text);
-                            // Service is running - show Stop option
-                            start_stop_i.set_text("Stop Service".to_string());
-                            restart_i.set_enabled(true);
-                        }
-                        AppEvent::Offline => {
-                            // Check if we were online before
-                            {
-                                let mut state = notification_state.borrow_mut();
-                                if state.was_online {
-                                    show_notification(
-                                        "dsync",
-                                        "Service offline"
-                                    );
-                                }
-                                state.was_online = false;
-                                state.was_locked = false;
-                            }
-
-                            let has_update = update_available.load(Ordering::Relaxed);
-                            let offline_icon = icon_from_spec(&tray_view::icon_spec(None, has_update));
-                            let texts = tray_view::offline_texts(version);
-
-                            if let Some(ref ti) = *tray_icon.borrow() {
-                                let _ = ti.set_icon(Some(offline_icon));
-                                let _ = ti.set_tooltip(Some(texts.tooltip));
-                            }
-                            status_i.set_text(texts.status_line);
-                            mode_i.set_text(texts.mode_line);
-                            gm_ip_i.set_text(texts.gm_line);
-                            // Service is stopped - show Start option
-                            start_stop_i.set_text("Start Service".to_string());
-                            restart_i.set_enabled(false);
-                        }
-                        AppEvent::NewVersionAvailable(new_version) => {
-                            // Update menu item text to show available version
-                            upgrade_i.set_text(format!("Upgrade to {}", new_version));
-
-                            // Show notification
-                            show_notification(
-                                "dsync",
-                                &format!("New version {} available", new_version)
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    if let Ok(event) = menu_channel.try_recv() {
-                        let sent = tray_view::report_click(&usage, event.id.as_ref(), usage_addr);
-                        if event.id == quit_i.id() {
-                            // The click is sent before the process ends (bounded by its timeouts).
-                            if let Some(h) = sent {
-                                let _ = h.join();
-                            }
-                            // Explicitly drop tray icon to clean up system tray
-                            tray_icon.borrow_mut().take();
-                            elwt.exit();
-                        } else if event.id == restart_i.id() {
-                            // Restart service using PowerShell (requires elevation)
-                            let _ = std::process::Command::new("powershell.exe")
-                                .args(["-Command", "Start-Process powershell -Verb RunAs -ArgumentList '-Command','Restart-Service dsync -Force'"])
-                                .spawn();
-                        } else if event.id == start_stop_i.id() {
-                            // Start or Stop service based on current state
-                            let is_online = notification_state.borrow().was_online;
-                            if is_online {
-                                // Service running - stop it
-                                let _ = std::process::Command::new("powershell.exe")
-                                    .args(["-Command", "Start-Process powershell -Verb RunAs -ArgumentList '-Command','Stop-Service dsync -Force'"])
-                                    .spawn();
-                            } else {
-                                // Service stopped - start it
-                                let _ = std::process::Command::new("powershell.exe")
-                                    .args(["-Command", "Start-Process powershell -Verb RunAs -ArgumentList '-Command','Start-Service dsync'"])
-                                    .spawn();
-                            }
-                        } else if event.id == log_i.id() {
-                            let _ = std::process::Command::new("notepad.exe")
-                                .arg(tray_view::log_path())
-                                .spawn();
-                        } else if event.id == live_log_i.id() {
-                            let _ = std::process::Command::new("powershell.exe")
-                                .args([
-                                    "-NoExit".to_string(),
-                                    "-Command".to_string(),
-                                    format!(
-                                        "Get-Content '{}' -Tail 20 -Wait",
-                                        tray_view::log_path().display()
-                                    ),
-                                ])
-                                .spawn();
-                        } else if event.id == config_i.id() {
-                            let _ = std::process::Command::new("notepad.exe")
-                                .arg(tray_view::config_path())
-                                .spawn();
-                        } else if event.id == upgrade_i.id() {
-                            // Run upgrade via PowerShell IRM (Invoke-RestMethod)
-                            // This downloads and executes the install script from GitHub
-                            let _ = std::process::Command::new("powershell.exe")
-                                .args([
-                                    "-Command",
-                                    "Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-Command','irm https://raw.githubusercontent.com/zbynekdrlik/dsync/master/install.ps1 | iex'"
-                                ])
-                                .spawn();
-                        }
-                    }
-                }
-            }
-        }).unwrap();
     }
-}
 
-#[cfg(windows)]
-fn main() {
-    app::main();
+    /// A PowerShell that Windows asks the user about first.
+    fn elevated(arguments: &str) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.arg("-Command").arg(format!(
+            "Start-Process powershell -Verb RunAs -ArgumentList {}",
+            arguments
+        ));
+        command
+    }
+
+    fn notepad(file: std::path::PathBuf) -> Command {
+        let mut command = Command::new("notepad.exe");
+        command.arg(file);
+        command
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_newer_version_is_one_by_number() {
+            assert!(is_newer("1.35.31", "v2.0.0"));
+            assert!(is_newer("2.0.9", "2.0.10"));
+            assert!(!is_newer("2.0.0", "v2.0.0"));
+            assert!(!is_newer("2.0.0", "v1.35.31"));
+            assert!(!is_newer("2.0.0", "nightly"));
+        }
+
+        #[test]
+        fn a_daemon_that_is_not_there_is_an_error() {
+            assert!(read_status().is_err(), "no dsync runs where this is tested");
+        }
+    }
 }
