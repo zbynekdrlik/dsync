@@ -267,6 +267,12 @@ The full text of this rule is in `.claude/rules-reference/clock-discipline-and-t
 - Measuring before/after on one build: set the arm constant huge (`EXCURSION_ARM_US = 1e12`)
   temporarily. That gives the plain-PI numbers without a second checkout.
 
+**v2.0.1 (#251): a Dante card that takes the clock over can move its rate ~25 ppm in 15 min.** The
+#166 boost ends after 420 s and used to shut this one out until then: every box lost the lock at
+~150 µs, 7 min after the change (SNV, 23.12.2026). Both may run now, the stronger is in force. The
+mean restarts when the change's fit and the refinement end: the phase an unknown rate leaves is in
+the pull, but the mirror still holds it. Without the restart only the two-clock bench noticed.
+
 **v1.35.14 — decide on a mirror of the plain PI (`excursion/plain_mirror.rs`).** The PR #207
 review's two limits on 1.016 s windows turned out to be one design fault and one detection limit:
 
