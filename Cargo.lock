@@ -433,7 +433,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dsync"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "dsync-ptp"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "byteorder",
