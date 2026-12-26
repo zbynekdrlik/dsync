@@ -1083,6 +1083,8 @@ impl PhaseLockCore {
             }
         }
         self.refine = None;
+        // dsync#251: as at the first fit's end.
+        self.excursion.restart_mean();
     }
 
     /// dsync#158: one window of the fit after a grandmaster change. Re-seeds the integrator once,
