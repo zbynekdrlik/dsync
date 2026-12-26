@@ -702,3 +702,33 @@ fn a_new_grandmaster_whose_rate_keeps_moving_stays_within_50_us_251() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// dsync#251: a new grandmaster whose rate is off by a few ppm and then rests starts no excursion
+/// boost. What the unknown rate leaves until the change's fit has measured it is retired along the
+/// pull; the detector read it as an excursion of the plain PI.
+#[test]
+fn a_new_grandmaster_with_a_steady_rate_starts_no_excursion_boost_251() {
+    for ppm in [3.0, -3.0, 5.0, -5.0] {
+        for seed in 1..=8u64 {
+            let mut jitter = Jitter::new(seed * 7919 + 5, 5.0);
+            let mut c = PhaseLockCore::new();
+            let osc0 = -3.8;
+            let mut p = Plant::new(osc0, -osc0);
+            let settle = (900.0 / DANTE_DT) as usize;
+            for n in 0..settle + (900.0 / DANTE_DT) as usize {
+                if n == settle {
+                    c.request_rebase();
+                    p.osc_ppm = osc0 + ppm;
+                }
+                let e = D + (p.e_ns + jitter.next()).round() as i64;
+                let out = c.on_window(e, true, -osc0, DANTE_DT);
+                p.advance(out.freq_ppm.expect("engaged"), DANTE_DT);
+                assert_eq!(
+                    c.excursion_level(),
+                    0.0,
+                    "{ppm} ppm, seed {seed}, window {n}"
+                );
+            }
+        }
+    }
+}
