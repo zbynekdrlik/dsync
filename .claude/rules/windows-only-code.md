@@ -114,6 +114,10 @@ of the icon itself is mended there, and here only the tag in `Cargo.toml` moves.
 own tests in the Lint job (Linux) and in the Windows build job; a plain `cargo test --workspace`
 leaves them out, because the bin needs `--features tray`.
 
+A crash at the first wait of any thread (`0xc0000005`, `vertdll!WaitOnAddress` in `cdb`) is an import
+library, not our code: `windows_x86_64_msvc` 0.24 binds `WaitOnAddress` to `vertdll.dll`, and which
+library wins depends on the order of linking. CI refuses a program that imports it.
+
 ## Windows warnings vs Windows clippy (dsync#210, v1.35.15)
 
 - `cargo check --target x86_64-pc-windows-gnu --all-targets` is warning-free since 1.35.15. Keep

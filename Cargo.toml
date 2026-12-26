@@ -59,7 +59,7 @@ windows = { version = "0.52", features = [
 ] }
 windows-service = "0.7"
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
-winrt-notification = "0.5"  # Windows toast notifications
+tauri-winrt-notification = "0.9"  # Windows toasts; winrt-notification 0.5 bound the program to vertdll.dll, which crashes it (dsync#249)
 reqwest = { version = "0.12", features = ["json", "native-tls"], default-features = false }  # HTTP client for version check (native-tls = Windows schannel, drops the rustls-webpki stack — #340 security audit RUSTSEC-2026-0098/0099/0104)
 
 # dsync#249: the icon beside the clock is the shared one of our applications, on Windows and on

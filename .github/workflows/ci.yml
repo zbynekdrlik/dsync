@@ -170,11 +170,9 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
+      # Strict: any advisory fails. An exception needs its reason beside the --ignore.
       - name: Run security audit
-        run: |
-          # Strict audit: fail on new advisories, but ignore known ones we've reviewed:
-          # - RUSTSEC-2022-0008: windows 0.24.0 delegate Send (transitive via winrt-notification, we don't use delegates)
-          cargo audit --deny warnings --ignore RUSTSEC-2022-0008
+        run: cargo audit --deny warnings
 
   # ============================================================================
   # Build Check (ensures code compiles on all targets)
@@ -249,6 +247,21 @@ jobs:
       - name: Build (Windows)
         if: runner.os == 'Windows'
         run: cargo build --release --features tray --bin dsync --bin dsync-tray --target ${{ matrix.target }}
+
+      # dsync#249: vertdll.dll is Windows' library for enclaves. An old import library of the crate
+      # `windows` (0.24) names it for WaitOnAddress, and then the first wait of a thread crashes.
+      - name: No program may import vertdll.dll (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in 'dsync.exe', 'dsync-tray.exe') {
+            $program = "target/${{ matrix.target }}/release/$name"
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($program))
+            if ($text -match '(?i)vertdll\.dll') { throw "$name imports vertdll.dll" }
+            if ($text -notmatch '(?i)kernel32\.dll') { throw "${name}: no imports found, the check is blind" }
+            "$name is fine"
+          }
 
   # ============================================================================
   # Code Coverage

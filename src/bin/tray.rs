@@ -289,7 +289,7 @@ mod windows {
     use std::process::Command;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
-    use winrt_notification::{Sound, Toast};
+    use tauri_winrt_notification::{Sound, Toast};
     use wstack_tray::Shown;
 
     const RELEASE: &str = "https://api.github.com/repos/zbynekdrlik/dsync/releases/latest";
