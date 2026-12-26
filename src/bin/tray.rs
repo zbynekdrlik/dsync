@@ -285,6 +285,7 @@ mod windows {
     use std::fs::File;
     use std::io::{self, Read};
     use std::net::SocketAddr;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::process::Command;
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
@@ -295,22 +296,38 @@ mod windows {
     const FIRST_CHECK: Duration = Duration::from_secs(10);
     const NEXT_CHECK: Duration = Duration::from_secs(6 * 60 * 60);
 
-    /// The daemon writes one status to whoever opens the pipe and closes it. An error is a daemon
-    /// that is not there; `None` is one whose answer did not come through this time.
-    fn read_status() -> io::Result<Option<TrayStatus>> {
-        let mut pipe = File::open(r"\\.\pipe\dsync")?;
-        let mut read = || {
-            let mut length = [0; 4];
-            pipe.read_exact(&mut length).ok()?;
-            let length = u32::from_le_bytes(length) as usize;
-            if length > tray_view::MAX_RESPONSE_BYTES {
-                return None;
+    /// The daemon writes one status to whoever opens the pipe, closes it and opens the next one: a
+    /// tray that comes in between, such as one of another session, tries again.
+    const TRIES: u32 = 5;
+    const NEXT_TRY: Duration = Duration::from_millis(30);
+    /// `SECURITY_IDENTIFICATION`: whoever has the pipe may ask who reads it, not act as the user.
+    const IDENTIFICATION: u32 = 0x0001_0000;
+
+    fn read_status() -> io::Result<TrayStatus> {
+        let mut tried = 1;
+        loop {
+            match read_once() {
+                Err(_) if tried < TRIES => std::thread::sleep(NEXT_TRY),
+                read => return read,
             }
-            let mut json = vec![0; length];
-            pipe.read_exact(&mut json).ok()?;
-            serde_json::from_slice(&json).ok()
-        };
-        Ok(read())
+            tried += 1;
+        }
+    }
+
+    fn read_once() -> io::Result<TrayStatus> {
+        let mut pipe = File::options()
+            .read(true)
+            .security_qos_flags(IDENTIFICATION)
+            .open(r"\\.\pipe\dsync")?;
+        let mut length = [0; 4];
+        pipe.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length > tray_view::MAX_RESPONSE_BYTES {
+            return Err(io::Error::other(format!("a status of {} bytes", length)));
+        }
+        let mut json = vec![0; length];
+        pipe.read_exact(&mut json)?;
+        Ok(serde_json::from_slice(&json)?)
     }
 
     fn notify(title: &str, text: &str) {
@@ -339,13 +356,17 @@ mod windows {
                 std::thread::sleep(NEXT_CHECK);
             }
         });
-        let (mut notices, mut status) = (Notices::default(), None);
+        let (mut notices, mut is_answering) = (Notices::default(), true);
         move || {
-            match read_status() {
-                Ok(Some(read)) => status = Some(read),
-                Ok(None) => {}
-                Err(_) => status = None,
+            let read = read_status();
+            if is_answering != read.is_ok() {
+                is_answering = read.is_ok();
+                match &read {
+                    Ok(_) => log::info!("the service answers"),
+                    Err(e) => log::warn!("the service does not answer: {}", e),
+                }
             }
+            let status = read.ok();
             for notice in notices.read(status.as_ref(), Instant::now()) {
                 notify(notice.title, &notice.text);
             }
