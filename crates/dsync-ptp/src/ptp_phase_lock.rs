@@ -1106,6 +1106,9 @@ impl PhaseLockCore {
         }
         let est = fit.estimate();
         self.gm_fit = None;
+        // dsync#251: the phase the unknown rate left goes to the pull below, so it is no excursion
+        // of the plain PI. Whether or not the fit re-seeds, which would be a jump at its edge.
+        self.excursion.restart_mean();
         if let Some(est) = est {
             if self.reseed(est, BOOT_RESEED_MIN_PPM, e_us) {
                 self.gm_refit = Some(est);
