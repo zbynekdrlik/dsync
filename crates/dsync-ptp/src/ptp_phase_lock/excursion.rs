@@ -129,7 +129,8 @@ pub const EXCURSION_REPORT_LEVEL: f64 = 0.25;
 /// The charge's whole decay (s): the hold, then the return.
 const EXCURSION_CHARGE_S: f64 = GM_BOOST_HOLD_S + GM_BOOST_RAMP_S;
 
-/// A boost starting from the normal gains in one window (the caller logs it).
+/// A boost starting in one window (the caller logs it); after a grandmaster change it can start
+/// while the #166 boost still runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExcursionArm {
     /// The running mean (µs) of the plain PI's error then.
@@ -208,12 +209,13 @@ impl ExcursionBoost {
         self.mirror.as_ref().map(|m| m.e_us())
     }
 
-    /// Boosts started from the normal gains since start.
+    /// Boosts started since start.
     pub fn arms(&self) -> u32 {
         self.arms
     }
 
-    /// The mean restarts (an engagement, a re-anchor, a followed step: `e` is a new quantity).
+    /// The mean restarts (an engagement, a re-anchor, a followed step, the end of the fits after a
+    /// grandmaster change: `e` is a new quantity).
     pub fn restart_mean(&mut self) {
         self.mirror = None;
         self.mean_us = None;
@@ -323,7 +325,7 @@ impl ExcursionBoost {
     /// One window the PI took: `tracked_us` = the error it tracked (`e` minus a running pull),
     /// `dt` its grandmaster seconds, `armable` = no boot fit owns the frequency and no frequency
     /// step was followed in this window. The core hands the real word first
-    /// ([`Self::set_loop_word`]). Returns the window where a boost starts from the normal gains.
+    /// ([`Self::set_loop_word`]). Returns the window where a boost starts.
     pub fn observe(&mut self, tracked_us: f64, dt: f64, armable: bool) -> Option<ExcursionArm> {
         let plain_us = self.mirror_window(tracked_us, dt);
         let (mean, unlearned) = self.measure(plain_us, dt);

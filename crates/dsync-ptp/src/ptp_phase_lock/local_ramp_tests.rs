@@ -712,7 +712,7 @@ fn a_new_grandmaster_with_a_steady_rate_starts_no_excursion_boost_251() {
     let (mut runs, mut boosted) = (0, Vec::new());
     for dt in [DT, DANTE_DT] {
         for jitter_us in [5.0, 10.0, 20.0] {
-            for ppm in [3.0, -3.0, 5.0, -5.0] {
+            for ppm in [3.0, -3.0, 5.0, -5.0, 8.0, -8.0] {
                 for seed in 1..=16u64 {
                     let mut jitter = Jitter::new(seed * 7919 + 5, jitter_us);
                     let mut c = PhaseLockCore::new();

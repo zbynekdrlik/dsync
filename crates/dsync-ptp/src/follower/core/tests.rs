@@ -1253,7 +1253,8 @@ fn a_handover_with_a_7_ppm_rate_step_at_the_change_keeps_the_lock_166() {
 }
 
 /// dsync#251 (iemmixer-snv, 23.12.2026): the new grandmaster's rate moved ~25 ppm in a straight
-/// line over 15 minutes; the follower lost the lock 7 minutes after the change at -151 µs.
+/// line over 15 minutes; the follower lost the lock 7 minutes after the change at -151 µs. (In this
+/// world the old code reached 152 µs, just short of the four windows that drop the lock.)
 fn linear_25_ppm_over_15_min(s: f64) -> f64 {
     25.0 * (s / 870.0).clamp(0.0, 1.0)
 }
@@ -1263,7 +1264,7 @@ fn linear_minus_25_ppm_over_15_min(s: f64) -> f64 {
 }
 
 #[test]
-fn a_new_grandmaster_whose_rate_keeps_moving_never_unlocks_the_follower_251() {
+fn a_new_grandmaster_whose_rate_keeps_moving_keeps_the_follower_within_50_us_251() {
     for (name, profile) in [
         ("+25 ppm", linear_25_ppm_over_15_min as fn(f64) -> f64),
         ("-25 ppm", linear_minus_25_ppm_over_15_min),

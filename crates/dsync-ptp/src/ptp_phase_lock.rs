@@ -220,8 +220,17 @@ pub const GM_BOOST_HOLD_S: f64 = 120.0;
 /// dsync#166 — PTP seconds over which the boost then returns to the normal gains, geometrically
 /// (`GM_BOOST_GAIN^(1 − t/ramp)`, smooth per window). Slow against the boosted loop (12 τ), so
 /// what is still moving is handed over to the normal PI gradually and the word never steps;
-/// the normal gains again 7 minutes after the change.
+/// the normal gains again 7 minutes after the change, unless an excursion holds them (#251).
 pub const GM_BOOST_RAMP_S: f64 = 300.0;
+
+/// dsync#251 — PTP seconds after a time-base change in which its fits learn the new rate (the
+/// first, usually ~11 s, and the 60 s refinement) under the full #166 boost. No excursion boost
+/// starts in them, and the excursion's mean starts anew at their end: what the unknown rate left
+/// is in the pull by then, but not in the detector's plain PI. A fixed time, not the fits' own
+/// end, which differs between two followers at a threshold. A line of 25 ppm in 15 min
+/// (0.029 ppm/s) reads 24.5 µs at ±10 µs window noise; the 50 µs hold to ~0.05 ppm/s, and from
+/// ~0.09 ppm/s on the detector takes the line for a frequency step and the lock can fall.
+pub const GM_FITS_S: f64 = 80.0;
 
 /// dsync#166 — the PI gains (`K_P`, `K_I`) at `boost_s` PTP seconds after the last time-base
 /// change (`None` = no boost running: the normal gains, bit for bit). A pure function of the
@@ -1002,10 +1011,20 @@ impl PhaseLockCore {
                 .last_taken_e_us
                 .is_some_and(|taken| (e_raw_us - taken).abs() > LATE_WINDOW_JUMP_US);
         // dsync#204: the boot's own fits own the frequency while they run, a followed step owns
-        // this window. A #166 grandmaster-change boost does not shut it out (dsync#251): the
-        // stronger of the two is in force ([`Self::gains`]), so a rate that keeps moving is held
-        // when the change's schedule returns to the normal gains.
-        let armable = !self.boot_fit_open && self.refine.is_none() && freq_step.is_none();
+        // this window. After a grandmaster change its fits own the first
+        // [`GM_FITS_S`], then the mean starts anew; the stronger of the two boosts is in force
+        // ([`Self::gains`]), so a rate that keeps moving is held when the #166 schedule returns
+        // to the normal gains (dsync#251).
+        let armable = !self.boot_fit_open
+            && self.refine.is_none()
+            && freq_step.is_none()
+            && !self.boost_s.is_some_and(|t| t < GM_FITS_S);
+        if self
+            .boost_s
+            .is_some_and(|t| t < GM_FITS_S && t + dt >= GM_FITS_S)
+        {
+            self.excursion.restart_mean();
+        }
         let (f, excursion) = self.pi_window(e_raw_us, dt, late, armable);
         self.fstep.note_word(f);
         self.last_freq_ppm = f;
@@ -1083,8 +1102,6 @@ impl PhaseLockCore {
             }
         }
         self.refine = None;
-        // dsync#251: as at the first fit's end.
-        self.excursion.restart_mean();
     }
 
     /// dsync#158: one window of the fit after a grandmaster change. Re-seeds the integrator once,
@@ -1108,9 +1125,6 @@ impl PhaseLockCore {
         }
         let est = fit.estimate();
         self.gm_fit = None;
-        // dsync#251: the phase the unknown rate left goes to the pull below, so it is no excursion
-        // of the plain PI. Whether or not the fit re-seeds, which would be a jump at its edge.
-        self.excursion.restart_mean();
         if let Some(est) = est {
             if self.reseed(est, BOOT_RESEED_MIN_PPM, e_us) {
                 self.gm_refit = Some(est);
