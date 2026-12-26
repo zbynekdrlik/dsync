@@ -1002,12 +1002,10 @@ impl PhaseLockCore {
                 .last_taken_e_us
                 .is_some_and(|taken| (e_raw_us - taken).abs() > LATE_WINDOW_JUMP_US);
         // dsync#204: the boot's own fits own the frequency while they run, a followed step owns
-        // this window, and a #166 grandmaster-change boost owns its minutes (a schedule in
-        // grandmaster time).
-        let armable = !self.boot_fit_open
-            && self.refine.is_none()
-            && freq_step.is_none()
-            && self.boost_s.is_none();
+        // this window. A #166 grandmaster-change boost does not shut it out (dsync#251): the
+        // stronger of the two is in force ([`Self::gains`]), so a rate that keeps moving is held
+        // when the change's schedule returns to the normal gains.
+        let armable = !self.boot_fit_open && self.refine.is_none() && freq_step.is_none();
         let (f, excursion) = self.pi_window(e_raw_us, dt, late, armable);
         self.fstep.note_word(f);
         self.last_freq_ppm = f;
