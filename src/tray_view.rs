@@ -26,6 +26,7 @@ use crate::clock_alarm::{
     compose_message, ClockAlarmStatus, CLOCK_ALARM_INTERVAL_FLOOR_S, CLOCK_ALARM_TITLE,
 };
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -218,7 +219,7 @@ pub fn icon_spec(status: Option<&TrayStatus>, update_badge: bool) -> IconSpec {
 /// How far the ring has to be from the one shown, as a part of its full strength, before it is
 /// another ring to a person (dsync#256).
 pub const RING_CLEAR: f32 = 0.2;
-/// And for how long without a break.
+/// And for how long, in three of four readings: one that spikes neither moves nor holds it.
 pub const RING_STAYS: Duration = Duration::from_secs(30);
 
 /// The icon between two readings (dsync#256). Another clock state or update badge shows at once.
@@ -226,9 +227,9 @@ pub const RING_STAYS: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct SteadyIcon {
     shown: Option<(TrayState, IconSpec)>,
-    /// Since when the ring has been clearly another one, and the nearest to the one shown that it
-    /// had in that time.
-    moved: Option<(Instant, f32)>,
+    /// The rings read in the last [`RING_STAYS`], and the one before them. It starts anew with each
+    /// picture.
+    read: VecDeque<(Instant, f32)>,
 }
 
 impl SteadyIcon {
@@ -243,40 +244,32 @@ impl SteadyIcon {
         let read = icon_spec(status, update_badge);
         let shown = match self.shown {
             Some((before, shown)) if before == state && shown.update_badge == update_badge => shown,
-            _ => {
-                self.moved = None;
-                self.shown = Some((state, read));
-                return read;
-            }
+            _ => return self.show(state, read),
         };
-        let away = read.pulse - shown.pulse;
-        if away.abs() < RING_CLEAR {
-            self.moved = None;
+        self.read.push_back((now, read.pulse));
+        let is_old = |(at, _): &(Instant, f32)| now.duration_since(*at) >= RING_STAYS;
+        while self.read.get(1).is_some_and(is_old) {
+            self.read.pop_front();
+        }
+        if !self.read.front().is_some_and(is_old) {
             return shown;
         }
-        let (since, nearest) = match self.moved {
-            // Still on the same side of the ring shown.
-            Some((since, nearest)) if (nearest > shown.pulse) == (away > 0.0) => {
-                let nearest = if away > 0.0 {
-                    nearest.min(read.pulse)
-                } else {
-                    nearest.max(read.pulse)
-                };
-                (since, nearest)
-            }
-            _ => (now, read.pulse),
-        };
-        if now.duration_since(since) < RING_STAYS {
-            self.moved = Some((since, nearest));
+        let mut rings: Vec<f32> = self.read.iter().map(|(_, ring)| *ring).collect();
+        let most = |far: usize| far * 4 >= rings.len() * 3;
+        let stronger = rings.iter().filter(|r| **r - shown.pulse >= RING_CLEAR);
+        let weaker = rings.iter().filter(|r| shown.pulse - **r >= RING_CLEAR);
+        if !most(stronger.count()) && !most(weaker.count()) {
             return shown;
         }
-        let stayed = IconSpec {
-            pulse: nearest,
-            ..read
-        };
-        self.moved = None;
-        self.shown = Some((state, stayed));
-        stayed
+        rings.sort_by(f32::total_cmp);
+        let pulse = rings[rings.len() / 2];
+        self.show(state, IconSpec { pulse, ..read })
+    }
+
+    fn show(&mut self, state: TrayState, spec: IconSpec) -> IconSpec {
+        self.read.clear();
+        self.shown = Some((state, spec));
+        spec
     }
 }
 

@@ -77,8 +77,8 @@ mod app {
         menu
     }
 
-    /// The ring in steps of a twentieth: so there are few pictures, and the system keeps those that
-    /// it has. When it moves is `SteadyIcon`'s.
+    /// The ring in steps of a twentieth: so there are few pictures, and on Linux each is written once.
+    /// When it moves is `SteadyIcon`'s.
     fn picture(spec: &IconSpec) -> Picture {
         let spec = IconSpec {
             pulse: (spec.pulse * 20.0).round() / 20.0,
