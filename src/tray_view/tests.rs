@@ -133,47 +133,72 @@ fn pulse_follows_the_drift_rate_per_state() {
     );
 }
 
-/// The rings of a locked clock whose drift reads `rates`, one reading every 2 s.
-fn rings(steady: &mut SteadyIcon, start: Instant, rates: &[f64]) -> Vec<f32> {
+/// The rings of a clock in `mode` whose drift reads `rates`, one reading every 2 s from a new icon.
+fn rings(mode: &str, rates: &[f64]) -> Vec<f32> {
+    let (mut steady, start) = (SteadyIcon::default(), Instant::now());
     let ring = |(i, rate): (usize, &f64)| {
         let now = start + Duration::from_secs(2 * i as u64);
-        let status = status("LOCK", true, true, *rate);
+        let status = status(mode, true, true, *rate);
         steady.next(Some(&status), false, now).pulse
     };
     rates.iter().enumerate().map(ring).collect()
 }
 
+/// dsync#256: like the smoothed drift of strih-snv, 0 to 3 us/s, and a spike far above it.
+fn wavering(i: usize) -> f64 {
+    match i % 14 {
+        13 => 18.0,
+        i => i as f64 * 0.23,
+    }
+}
+
 #[test]
 fn a_wavering_drift_keeps_the_ring() {
-    // dsync#256: the smoothed drift of strih-snv, 0 to 3 us/s, and single spikes far above it.
-    let wavering: Vec<f64> = (0..20_000)
-        .map(|i| match i % 14 {
-            13 => 18.0,
-            i => i as f64 * 0.23,
-        })
-        .collect();
-    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &wavering);
-    assert!(rings.iter().all(|ring| *ring == rings[0]), "{rings:?}");
+    let rates: Vec<f64> = (0..20_000).map(wavering).collect();
+    for mode in ["LOCK", "NANO"] {
+        let rings = rings(mode, &rates);
+        assert!(rings.iter().all(|ring| *ring == 0.0), "{mode}: {rings:?}");
+    }
+}
+
+#[test]
+fn a_spike_at_the_first_reading_does_not_stay() {
+    let rates: Vec<f64> = (13..2_000).map(wavering).collect();
+    let rings = rings("LOCK", &rates);
+    assert_eq!(rings[0], 0.9);
+    let after = rings[16];
+    assert!(after < 0.15, "{rings:?}");
+    assert!(rings[16..].iter().all(|ring| *ring == after), "{rings:?}");
 }
 
 #[test]
 fn a_drift_that_moved_and_stayed_gets_its_ring_after_the_wait() {
-    // 0 for 10 s, then 8 to 12 us/s: a ring of 0.4 to 0.6.
-    let mut rates = vec![0.0; 5];
-    rates.extend([10.0, 12.0, 8.0].iter().cycle().take(30));
-    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &rates);
-    // The first clear reading is the 5th; 30 s later is the 20th. The nearest of them is taken.
-    assert!(rings[..20].iter().all(|ring| *ring == 0.0), "{rings:?}");
-    assert!(rings[20..].iter().all(|ring| *ring == 0.4), "{rings:?}");
+    // For 60 s none, then 8 to 12 us/s: a ring of 0.4 to 0.6.
+    let mut rates = vec![0.0; 30];
+    rates.extend([10.0, 12.0, 8.0].iter().cycle().take(60));
+    let rings = rings("LOCK", &rates);
+    // 12 of the last 16 readings are clear with the 12th.
+    assert!(rings[..41].iter().all(|ring| *ring == 0.0), "{rings:?}");
+    assert!(rings[41..].iter().all(|ring| *ring == 0.5), "{rings:?}");
 }
 
 #[test]
-fn a_drift_that_comes_back_starts_the_wait_anew() {
-    let mut rates = vec![0.0];
-    rates.extend([10.0; 14]);
-    rates.push(0.0);
-    rates.extend([10.0; 14]);
-    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &rates);
+fn a_drift_that_falls_takes_the_ring_away_in_one_step() {
+    // As after a lock: strong for 60 s, then soon still.
+    let mut rates = vec![20.0; 30];
+    rates.extend([15.0, 8.0, 3.0]);
+    rates.extend([0.0; 60]);
+    let rings = rings("LOCK", &rates);
+    assert!(rings[..41].iter().all(|ring| *ring == 1.0), "{rings:?}");
+    assert!(rings[41..].iter().all(|ring| *ring == 0.0), "{rings:?}");
+}
+
+#[test]
+fn a_drift_that_comes_back_keeps_the_ring() {
+    let mut rates = vec![0.0; 16];
+    rates.extend([10.0; 11]);
+    rates.extend([0.0; 16]);
+    let rings = rings("LOCK", &rates);
     assert!(rings.iter().all(|ring| *ring == 0.0), "{rings:?}");
 }
 
@@ -181,7 +206,7 @@ fn a_drift_that_comes_back_starts_the_wait_anew() {
 fn a_drift_that_jumps_from_side_to_side_is_not_one_that_stayed() {
     let mut rates = vec![10.0];
     rates.extend([0.0, 20.0].iter().cycle().take(60));
-    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &rates);
+    let rings = rings("LOCK", &rates);
     assert!(rings.iter().all(|ring| *ring == 0.5), "{rings:?}");
 }
 
@@ -191,14 +216,36 @@ fn another_state_or_badge_shows_at_once() {
     let locked = status("LOCK", true, true, 2.0);
     let first = steady.next(Some(&locked), false, now);
     assert_eq!(first, icon_spec(Some(&locked), false));
-    assert_eq!(steady.next(None, false, now), icon_spec(None, false));
-    assert_eq!(steady.next(Some(&locked), true, now).rgb, RGB_LOCKED);
+    // The badge alone, on and off.
     assert!(steady.next(Some(&locked), true, now).update_badge);
+    assert!(!steady.next(Some(&locked), false, now).update_badge);
+    assert_eq!(steady.next(None, false, now), icon_spec(None, false));
+    assert_eq!(steady.next(Some(&locked), false, now), first);
     // Settled and acquiring have one colour and differ in the ring alone.
     let settled = status("PROD", false, true, 0.0);
     let acquiring = status("ACQ", false, false, 0.0);
-    assert_eq!(steady.next(Some(&settled), true, now).pulse, 0.3);
-    assert_eq!(steady.next(Some(&acquiring), true, now).pulse, 0.0);
+    assert_eq!(steady.next(Some(&settled), false, now).pulse, 0.3);
+    assert_eq!(steady.next(Some(&acquiring), false, now).pulse, 0.0);
+}
+
+#[test]
+fn what_was_read_before_another_state_does_not_count_for_its_ring() {
+    let (mut steady, start) = (SteadyIcon::default(), Instant::now());
+    let mut at = |second, mode, rate| {
+        let now = start + Duration::from_secs(second);
+        steady
+            .next(Some(&status(mode, true, true, rate)), false, now)
+            .pulse
+    };
+    assert_eq!(at(0, "LOCK", 0.0), 0.0);
+    for second in 1..29 {
+        assert_eq!(at(second, "LOCK", 20.0), 0.0);
+    }
+    assert_eq!(at(29, "FALLBACK", 0.0), 0.0);
+    for second in 30..60 {
+        assert_eq!(at(second, "FALLBACK", 20.0), 0.0, "{second}");
+    }
+    assert_eq!(at(60, "FALLBACK", 20.0), 1.0);
 }
 
 #[test]
