@@ -433,7 +433,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dsync"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "dsync-ptp"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -542,12 +542,11 @@ dependencies = [
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -1820,15 +1819,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc507d0efdc8ce91a17455b1efe9ada6a21e2414470b3f1d84aefc7ebcf247bd"
 
 [[package]]
-name = "rustc_version"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
-dependencies = [
- "semver",
-]
-
-[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1908,12 +1898,6 @@ dependencies = [
  "core-foundation-sys",
  "libc",
 ]
-
-[[package]]
-name = "semver"
-version = "1.0.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
@@ -2813,11 +2797,13 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "wstack-tray"
-version = "0.9.2"
-source = "git+https://github.com/zbynekdrlik/wstack?tag=v0.9.2#5ef9690e79b98326bb3d6e26bbed13ba1ff22650"
+version = "0.19.1"
+source = "git+https://github.com/zbynekdrlik/wstack?tag=v0.19.1#9b1a7ee4409da9576b75788c10bee9b47cc4e263"
 dependencies = [
  "arboard",
  "gtk",
+ "libappindicator",
+ "png",
  "serde",
  "tracing",
  "tray-icon",

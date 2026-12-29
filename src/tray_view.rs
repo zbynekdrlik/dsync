@@ -11,6 +11,7 @@
 //! - [`tray_state`] + [`icon_spec`]: the clock state and the icon colour, pulse ring and
 //!   update badge for it; no status (daemon unreachable) is always the red offline icon,
 //!   never a stale green;
+//! - [`SteadyIcon`]: keeps the picture while only the drift wavers (dsync#256);
 //! - [`render_icon_rgba`]: the 32x32 RGBA pixels of that icon, a clock face (dsync#177);
 //! - [`status_texts`] / [`offline_texts`]: the tooltip and the read-only menu lines;
 //! - [`Notices`]: what the Windows tray notifies about, with [`ClockAlarmCadence`] for the
@@ -25,6 +26,7 @@ use crate::clock_alarm::{
     compose_message, ClockAlarmStatus, CLOCK_ALARM_INTERVAL_FLOOR_S, CLOCK_ALARM_TITLE,
 };
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -211,6 +213,63 @@ pub fn icon_spec(status: Option<&TrayStatus>, update_badge: bool) -> IconSpec {
         rgb,
         pulse,
         update_badge,
+    }
+}
+
+/// How far the ring has to be from the one shown, as a part of its full strength, before it is
+/// another ring to a person (dsync#256).
+pub const RING_CLEAR: f32 = 0.2;
+/// And for how long, in three of four readings: one that spikes neither moves nor holds it.
+pub const RING_STAYS: Duration = Duration::from_secs(30);
+
+/// The icon between two readings (dsync#256). Another clock state or update badge shows at once.
+/// The drift is never still, so the ring moves only when it is clearly another one and stays so.
+#[derive(Default)]
+pub struct SteadyIcon {
+    shown: Option<(TrayState, IconSpec)>,
+    /// The rings read in the last [`RING_STAYS`], and the one before them. It starts anew with each
+    /// picture.
+    read: VecDeque<(Instant, f32)>,
+}
+
+impl SteadyIcon {
+    /// What to draw after this reading.
+    pub fn next(
+        &mut self,
+        status: Option<&TrayStatus>,
+        update_badge: bool,
+        now: Instant,
+    ) -> IconSpec {
+        let state = tray_state(status);
+        let read = icon_spec(status, update_badge);
+        let shown = match self.shown {
+            Some((before, shown)) if before == state && shown.update_badge == update_badge => shown,
+            _ => return self.show(state, read),
+        };
+        self.read.push_back((now, read.pulse));
+        let is_old = |(at, _): &(Instant, f32)| now.duration_since(*at) >= RING_STAYS;
+        while self.read.get(1).is_some_and(is_old) {
+            self.read.pop_front();
+        }
+        if !self.read.front().is_some_and(is_old) {
+            return shown;
+        }
+        let mut rings: Vec<f32> = self.read.iter().map(|(_, ring)| *ring).collect();
+        let most = |far: usize| far * 4 >= rings.len() * 3;
+        let stronger = rings.iter().filter(|r| **r - shown.pulse >= RING_CLEAR);
+        let weaker = rings.iter().filter(|r| shown.pulse - **r >= RING_CLEAR);
+        if !most(stronger.count()) && !most(weaker.count()) {
+            return shown;
+        }
+        rings.sort_by(f32::total_cmp);
+        let pulse = rings[rings.len() / 2];
+        self.show(state, IconSpec { pulse, ..read })
+    }
+
+    fn show(&mut self, state: TrayState, spec: IconSpec) -> IconSpec {
+        self.read.clear();
+        self.shown = Some((state, spec));
+        spec
     }
 }
 
