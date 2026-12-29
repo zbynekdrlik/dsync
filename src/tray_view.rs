@@ -226,6 +226,9 @@ pub const RING_STAYS: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct SteadyIcon {
     shown: Option<(TrayState, IconSpec)>,
+    /// Since when the ring has been clearly another one, and the nearest to the one shown that it
+    /// had in that time.
+    moved: Option<(Instant, f32)>,
 }
 
 impl SteadyIcon {
@@ -234,11 +237,46 @@ impl SteadyIcon {
         &mut self,
         status: Option<&TrayStatus>,
         update_badge: bool,
-        _now: Instant,
+        now: Instant,
     ) -> IconSpec {
-        let spec = icon_spec(status, update_badge);
-        self.shown = Some((tray_state(status), spec));
-        spec
+        let state = tray_state(status);
+        let read = icon_spec(status, update_badge);
+        let shown = match self.shown {
+            Some((before, shown)) if before == state && shown.update_badge == update_badge => shown,
+            _ => {
+                self.moved = None;
+                self.shown = Some((state, read));
+                return read;
+            }
+        };
+        let away = read.pulse - shown.pulse;
+        if away.abs() < RING_CLEAR {
+            self.moved = None;
+            return shown;
+        }
+        let (since, nearest) = match self.moved {
+            // Still on the same side of the ring shown.
+            Some((since, nearest)) if (nearest > shown.pulse) == (away > 0.0) => {
+                let nearest = if away > 0.0 {
+                    nearest.min(read.pulse)
+                } else {
+                    nearest.max(read.pulse)
+                };
+                (since, nearest)
+            }
+            _ => (now, read.pulse),
+        };
+        if now.duration_since(since) < RING_STAYS {
+            self.moved = Some((since, nearest));
+            return shown;
+        }
+        let stayed = IconSpec {
+            pulse: nearest,
+            ..read
+        };
+        self.moved = None;
+        self.shown = Some((state, stayed));
+        stayed
     }
 }
 

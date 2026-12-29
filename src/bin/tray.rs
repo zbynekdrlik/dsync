@@ -23,9 +23,10 @@ mod app {
     use super::linux as system;
     #[cfg(windows)]
     use super::windows as system;
-    use dsync::tray_view::{self, Action, IconSpec, TrayStatus, TrayTexts};
+    use dsync::tray_view::{self, Action, IconSpec, SteadyIcon, TrayStatus, TrayTexts};
     use std::ops::ControlFlow;
     use std::process::ExitCode;
+    use std::time::Instant;
     use wstack_tray::{Ended, Line, Picture, Shown, Tray};
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -76,8 +77,8 @@ mod app {
         menu
     }
 
-    /// The ring in steps of a twentieth: the drift is never quite still, and each other picture is
-    /// drawn anew by the system.
+    /// The ring in steps of a twentieth: so there are few pictures, and the system keeps those that
+    /// it has. When it moves is `SteadyIcon`'s.
     fn picture(spec: &IconSpec) -> Picture {
         let spec = IconSpec {
             pulse: (spec.pulse * 20.0).round() / 20.0,
@@ -97,13 +98,18 @@ mod app {
     }
 
     /// One reading (`None` = the daemon does not answer) and the newer version, if there is one.
-    pub fn shown(status: Option<&TrayStatus>, upgrade: Option<&str>) -> Shown<Action> {
+    pub fn shown(
+        status: Option<&TrayStatus>,
+        upgrade: Option<&str>,
+        steady: &mut SteadyIcon,
+        now: Instant,
+    ) -> Shown<Action> {
         let texts = match status {
             Some(status) => tray_view::status_texts(status, VERSION),
             None => tray_view::offline_texts(VERSION),
         };
         Shown {
-            picture: picture(&tray_view::icon_spec(status, upgrade.is_some())),
+            picture: picture(&steady.next(status, upgrade.is_some(), now)),
             menu: menu(&texts, status.is_some(), upgrade, cfg!(windows)),
             over: texts.tooltip,
         }
@@ -156,6 +162,11 @@ mod app {
                 other => panic!("not in dsync's menu: {other:?}"),
             };
             menu.iter().map(word).collect()
+        }
+
+        /// What a tray shows that has just started.
+        fn first(status: Option<&TrayStatus>, upgrade: Option<&str>) -> Shown<Action> {
+            shown(status, upgrade, &mut SteadyIcon::default(), Instant::now())
         }
 
         fn locked() -> TrayStatus {
@@ -234,15 +245,30 @@ mod app {
         }
 
         #[test]
+        fn a_wavering_drift_changes_the_words_and_not_the_picture() {
+            let (mut steady, now) = (SteadyIcon::default(), Instant::now());
+            let mut at = |rate| {
+                let status = TrayStatus {
+                    smoothed_rate_ppm: rate,
+                    ..locked()
+                };
+                shown(Some(&status), None, &mut steady, now)
+            };
+            let (still, wavers) = (at(0.0), at(0.9));
+            assert_eq!(still.picture, wavers.picture);
+            assert_ne!(still.over, wavers.over);
+        }
+
+        #[test]
         fn a_daemon_that_does_not_answer_is_the_red_icon() {
-            let offline = shown(None, None);
+            let offline = first(None, None);
             assert_eq!(
                 offline.picture,
                 picture(&IconSpec::plain(tray_view::RGB_OFFLINE))
             );
             assert_eq!(offline.over, format!("dsync v{VERSION}\nService Offline"));
-            assert_ne!(shown(Some(&locked()), None).picture, offline.picture);
-            assert_ne!(shown(None, Some("v3.0.0")).picture, offline.picture);
+            assert_ne!(first(Some(&locked()), None).picture, offline.picture);
+            assert_ne!(first(None, Some("v3.0.0")).picture, offline.picture);
         }
     }
 }
@@ -251,23 +277,23 @@ mod app {
 /// `notify-send`s the NO PTP CLOCK alarm itself (dsync#114).
 #[cfg(target_os = "linux")]
 mod linux {
-    use dsync::tray_view::{self, Action};
+    use dsync::tray_view::{self, Action, SteadyIcon};
     use std::net::SocketAddr;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use wstack_tray::Shown;
 
     /// How long one reading may take.
     const PATIENCE: Duration = Duration::from_secs(1);
 
     pub fn look(endpoint: SocketAddr) -> impl FnMut() -> Shown<Action> + Send + 'static {
-        let mut before = None;
+        let (mut before, mut steady) = (None, SteadyIcon::default());
         move || {
             let status = tray_view::fetch_status(endpoint, PATIENCE);
             let state = tray_view::tray_state(status.as_ref());
             if before.replace(state) != Some(state) {
                 log::info!("the clock is {}", state.label());
             }
-            super::app::shown(status.as_ref(), None)
+            super::app::shown(status.as_ref(), None, &mut steady, Instant::now())
         }
     }
 
@@ -280,7 +306,7 @@ mod linux {
 /// actions of the service.
 #[cfg(windows)]
 mod windows {
-    use dsync::tray_view::{self, Action, Notices, TrayStatus};
+    use dsync::tray_view::{self, Action, Notices, SteadyIcon, TrayStatus};
     use serde::Deserialize;
     use std::fs::File;
     use std::io::{self, Read};
@@ -357,6 +383,7 @@ mod windows {
             }
         });
         let (mut notices, mut is_answering) = (Notices::default(), true);
+        let mut steady = SteadyIcon::default();
         move || {
             let read = read_status();
             if is_answering != read.is_ok() {
@@ -367,10 +394,16 @@ mod windows {
                 }
             }
             let status = read.ok();
-            for notice in notices.read(status.as_ref(), Instant::now()) {
+            let now = Instant::now();
+            for notice in notices.read(status.as_ref(), now) {
                 notify(notice.title, &notice.text);
             }
-            super::app::shown(status.as_ref(), newer.get().map(String::as_str))
+            super::app::shown(
+                status.as_ref(),
+                newer.get().map(String::as_str),
+                &mut steady,
+                now,
+            )
         }
     }
 
