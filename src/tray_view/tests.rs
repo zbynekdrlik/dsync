@@ -133,6 +133,74 @@ fn pulse_follows_the_drift_rate_per_state() {
     );
 }
 
+/// The rings of a locked clock whose drift reads `rates`, one reading every 2 s.
+fn rings(steady: &mut SteadyIcon, start: Instant, rates: &[f64]) -> Vec<f32> {
+    let ring = |(i, rate): (usize, &f64)| {
+        let now = start + Duration::from_secs(2 * i as u64);
+        let status = status("LOCK", true, true, *rate);
+        steady.next(Some(&status), false, now).pulse
+    };
+    rates.iter().enumerate().map(ring).collect()
+}
+
+#[test]
+fn a_wavering_drift_keeps_the_ring() {
+    // dsync#256: the smoothed drift of strih-snv, 0 to 3 us/s, and single spikes far above it.
+    let wavering: Vec<f64> = (0..20_000)
+        .map(|i| match i % 14 {
+            13 => 18.0,
+            i => i as f64 * 0.23,
+        })
+        .collect();
+    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &wavering);
+    assert!(rings.iter().all(|ring| *ring == rings[0]), "{rings:?}");
+}
+
+#[test]
+fn a_drift_that_moved_and_stayed_gets_its_ring_after_the_wait() {
+    // 0 for 10 s, then 8 to 12 us/s: a ring of 0.4 to 0.6.
+    let mut rates = vec![0.0; 5];
+    rates.extend([10.0, 12.0, 8.0].iter().cycle().take(30));
+    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &rates);
+    // The first clear reading is the 5th; 30 s later is the 20th. The nearest of them is taken.
+    assert!(rings[..20].iter().all(|ring| *ring == 0.0), "{rings:?}");
+    assert!(rings[20..].iter().all(|ring| *ring == 0.4), "{rings:?}");
+}
+
+#[test]
+fn a_drift_that_comes_back_starts_the_wait_anew() {
+    let mut rates = vec![0.0];
+    rates.extend([10.0; 14]);
+    rates.push(0.0);
+    rates.extend([10.0; 14]);
+    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &rates);
+    assert!(rings.iter().all(|ring| *ring == 0.0), "{rings:?}");
+}
+
+#[test]
+fn a_drift_that_jumps_from_side_to_side_is_not_one_that_stayed() {
+    let mut rates = vec![10.0];
+    rates.extend([0.0, 20.0].iter().cycle().take(60));
+    let rings = rings(&mut SteadyIcon::default(), Instant::now(), &rates);
+    assert!(rings.iter().all(|ring| *ring == 0.5), "{rings:?}");
+}
+
+#[test]
+fn another_state_or_badge_shows_at_once() {
+    let (mut steady, now) = (SteadyIcon::default(), Instant::now());
+    let locked = status("LOCK", true, true, 2.0);
+    let first = steady.next(Some(&locked), false, now);
+    assert_eq!(first, icon_spec(Some(&locked), false));
+    assert_eq!(steady.next(None, false, now), icon_spec(None, false));
+    assert_eq!(steady.next(Some(&locked), true, now).rgb, RGB_LOCKED);
+    assert!(steady.next(Some(&locked), true, now).update_badge);
+    // Settled and acquiring have one colour and differ in the ring alone.
+    let settled = status("PROD", false, true, 0.0);
+    let acquiring = status("ACQ", false, false, 0.0);
+    assert_eq!(steady.next(Some(&settled), true, now).pulse, 0.3);
+    assert_eq!(steady.next(Some(&acquiring), true, now).pulse, 0.0);
+}
+
 #[test]
 fn update_badge_is_passed_through() {
     assert!(icon_spec(Some(&status("LOCK", true, true, 0.0)), true).update_badge);

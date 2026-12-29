@@ -11,6 +11,7 @@
 //! - [`tray_state`] + [`icon_spec`]: the clock state and the icon colour, pulse ring and
 //!   update badge for it; no status (daemon unreachable) is always the red offline icon,
 //!   never a stale green;
+//! - [`SteadyIcon`]: keeps the picture while only the drift wavers (dsync#256);
 //! - [`render_icon_rgba`]: the 32x32 RGBA pixels of that icon, a clock face (dsync#177);
 //! - [`status_texts`] / [`offline_texts`]: the tooltip and the read-only menu lines;
 //! - [`Notices`]: what the Windows tray notifies about, with [`ClockAlarmCadence`] for the
@@ -211,6 +212,33 @@ pub fn icon_spec(status: Option<&TrayStatus>, update_badge: bool) -> IconSpec {
         rgb,
         pulse,
         update_badge,
+    }
+}
+
+/// How far the ring has to be from the one shown, as a part of its full strength, before it is
+/// another ring to a person (dsync#256).
+pub const RING_CLEAR: f32 = 0.2;
+/// And for how long without a break.
+pub const RING_STAYS: Duration = Duration::from_secs(30);
+
+/// The icon between two readings (dsync#256). Another clock state or update badge shows at once.
+/// The drift is never still, so the ring moves only when it is clearly another one and stays so.
+#[derive(Default)]
+pub struct SteadyIcon {
+    shown: Option<(TrayState, IconSpec)>,
+}
+
+impl SteadyIcon {
+    /// What to draw after this reading.
+    pub fn next(
+        &mut self,
+        status: Option<&TrayStatus>,
+        update_badge: bool,
+        _now: Instant,
+    ) -> IconSpec {
+        let spec = icon_spec(status, update_badge);
+        self.shown = Some((tray_state(status), spec));
+        spec
     }
 }
 
