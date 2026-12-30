@@ -90,7 +90,11 @@ fn open_pair<F: PtpSocketFactory>(factory: &mut F, iface: String, ip: Ipv4Addr) 
 /// One received message: the bytes, their count, the kernel's receive stamp, the sender.
 type Received = (Vec<u8>, usize, SystemTime, Option<Ipv4Addr>);
 
-/// The next message of the two sockets.
+/// The next message of the two sockets, a Sync always before its Follow_Up (dsync#258).
+///
+/// The event socket goes first, but both messages may arrive between its read and the general
+/// socket's. So a general message is handed out only once the event socket was seen empty AFTER
+/// that message was read; until then it waits in `held`.
 fn next_message<T>(
     held: &mut Option<T>,
     mut event: impl FnMut() -> Result<Option<T>>,
@@ -102,7 +106,14 @@ fn next_message<T>(
     if let Some(got) = held.take() {
         return Ok(Some(got));
     }
-    general()
+    let Some(got) = general()? else {
+        return Ok(None);
+    };
+    *held = Some(got);
+    if let Some(sync) = event()? {
+        return Ok(Some(sync));
+    }
+    Ok(held.take())
 }
 
 /// Read one message from `sock`, `None` when nothing is queued.
@@ -214,7 +225,8 @@ impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
 
     fn reset(&mut self) -> Result<()> {
         // Drain buffers to prevent processing old packets after a clock step
-        if let Some(joined) = self.joined.as_ref() {
+        if let Some(joined) = self.joined.as_mut() {
+            joined.held = None;
             drain(&joined.event);
             drain(&joined.general);
         }

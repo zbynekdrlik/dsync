@@ -270,18 +270,6 @@ const MAX_DELTA_NS: i64 = 2_000_000_000; // 2s - reject obviously invalid deltas
 // - No manual tuning needed - it learns from the oscillation pattern
 // ==========================================================================
 
-// ==========================================================================
-// TWO-PHASE CONTROL: ACQUISITION vs PRODUCTION
-// ==========================================================================
-// ACQUISITION: Fast convergence to lock (offset > 50µs)
-//   - Aggressive P-term: P_GAIN_ACQ = 1.0 (10x production)
-//   - Target: reach <50µs within 1 minute
-//
-// PRODUCTION: Gentle stability (offset < 50µs)
-//   - Gentle P-term: P_GAIN_PROD = 0.1
-//   - Auto-adaptive drift learning
-// ==========================================================================
-
 // dsync#136: the gains, the NANO thresholds, `DRIFT_MAX_PPM` and `LOCK_STABLE_COUNT` live with
 // the extracted rate servo (`dsync_ptp::rate_servo`).
 
