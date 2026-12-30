@@ -546,22 +546,7 @@ fn two_followers_with_the_measured_conversion_residue_agree_within_a_microsecond
         let mut world = World::new(0x5eed_1660 ^ (seed << 8), 4_000.0);
         world.gm_ppm = 20.0;
         world.pc_ppm = 0.0;
-        world.shared_rx = true;
-        world.rx_residue_ns = 40;
-        let mut a = new_core(&world);
-        let mut b = new_core(&world);
-        let mut worst = 0_i64;
-        while world.t < 150 * 1_000_000_000 {
-            world.tick(&mut [&mut a, &mut b]);
-            let m = world.mono(world.t);
-            if let (Some(pa), Some(pb)) = (a.model().ptp_at(m), b.model().ptp_at(m)) {
-                // As `library_acceptance` compares: once both report [41] (the published lock).
-                if a.model().locked && b.model().locked {
-                    worst = worst.max((pa - pb).abs());
-                }
-            }
-        }
-        assert!(a.model().locked && b.model().locked, "seed {seed}: no lock");
+        let worst = worst_pair_after_lock(&mut world, 150);
         if worst > 1_000 {
             fails.push((seed, worst));
         }
@@ -570,6 +555,62 @@ fn two_followers_with_the_measured_conversion_residue_agree_within_a_microsecond
         fails.is_empty(),
         "followers > 1 µs apart (seed, ns): {fails:?}"
     );
+}
+
+/// dsync#258: the rate servo's gain switched at 5 µs/s, in one follower a window or more before the
+/// other, and the pair was up to 12.3 µs apart at the lock. The worst pairs of a sweep over 12 000
+/// (grandmaster rate in ppm, seed).
+#[test]
+fn two_followers_that_settle_at_the_old_gain_switch_agree_within_a_microsecond_258() {
+    let pairs = [
+        (25.0, 246_u64),
+        (25.0, 364),
+        (-25.0, 37),
+        (25.0, 202),
+        (22.5, 329),
+        (20.0, 48),
+        (30.0, 156),
+        (27.5, 30),
+        (-30.0, 371),
+        (25.0, 190),
+        (-10.0, 22),
+        (15.0, 132),
+    ];
+    let mut fails = Vec::new();
+    for (gm_ppm, seed) in pairs {
+        let mut world = World::new(0x5eed_0258 ^ (seed << 8), 4_000.0);
+        world.gm_ppm = gm_ppm;
+        world.pc_ppm = 0.0;
+        let worst = worst_pair_after_lock(&mut world, 90);
+        if worst > 1_000 {
+            fails.push((gm_ppm, seed, worst));
+        }
+    }
+    assert!(
+        fails.is_empty(),
+        "followers > 1 µs apart (ppm, seed, ns): {fails:?}"
+    );
+}
+
+/// Two followers on one PC with dev1's stamp residue: how far apart (ns) they were at worst while
+/// both reported the lock, as `library_acceptance` compares them.
+fn worst_pair_after_lock(world: &mut World, secs: i64) -> i64 {
+    world.shared_rx = true;
+    world.rx_residue_ns = 40;
+    let mut a = new_core(world);
+    let mut b = new_core(world);
+    let mut worst = 0_i64;
+    while world.t < secs * 1_000_000_000 {
+        world.tick(&mut [&mut a, &mut b]);
+        let m = world.mono(world.t);
+        if let (Some(pa), Some(pb)) = (a.model().ptp_at(m), b.model().ptp_at(m)) {
+            if a.model().locked && b.model().locked {
+                worst = worst.max((pa - pb).abs());
+            }
+        }
+    }
+    assert!(a.model().locked && b.model().locked, "no lock");
+    worst
 }
 
 /// dsync#160 (dstack, mbc-snv 9-10.11.2026): neither the service nor the follower locked on the

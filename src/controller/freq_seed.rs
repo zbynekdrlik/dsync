@@ -105,7 +105,7 @@ where
     /// dsync#142: a MEASURED window's raw rate (over `dt_secs`) while the seed is judged. The
     /// judge reads the rate the oscillator shows against the SEED itself: the raw rate minus what
     /// the word in force over this window's span (half the previous word, half the last one, see
-    /// `FreqSeed::word_last`) differed from the seed, so the ACQ P term (gain 0.8) neither hides
+    /// `FreqSeed::word_last`) differed from the seed, so the P term neither hides
     /// nor inflates a seed's error.
     ///
     /// Returns the amount to take off this window's raw rate: 0, except at a rejection, where the

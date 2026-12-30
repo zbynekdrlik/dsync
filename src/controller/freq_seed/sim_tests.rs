@@ -243,9 +243,8 @@ fn a_good_seed_is_kept_under_windows_level_jitter_142() {
 }
 
 fn the_judge_reads_the_error_against_the_seed_not_against_the_p_term_142() {
-    // The ACQ P term (0.8) pulls the word toward the oscillator after the first measured window,
-    // so the raw rate understates a wrong seed: 25 ppm off reads ~25, ~15, ~11, ... A judge on the
-    // raw rate accepts it; on the rate against the seed it does not. A 15 ppm error (a seed closer
+    // The P term pulls the word toward the oscillator after the first measured window, so the raw
+    // rate understates a wrong seed more with every window. A judge on the raw rate accepts it; on the rate against the seed it does not. A 15 ppm error (a seed closer
     // than the cold start's 0) is kept. (The window-average word itself is pinned by
     // `freq_seed::tests::the_judge_charges_each_window_half_to_the_previous_word_and_half_to_the_last_142`.)
     for &s in &SEEDS {
