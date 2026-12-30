@@ -20,7 +20,7 @@ dsync-ptp = { path = "crates/dsync-ptp", version = "2.0.2" }
 
 [package]
 name = "dsync"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 description = "High-precision PTPv1 synchronization for audio networks"
 license = "MIT"
