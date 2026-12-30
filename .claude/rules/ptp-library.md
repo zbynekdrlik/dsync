@@ -132,6 +132,17 @@ arithmetic bit-for-bit. `MonoNs` lets the follower and its simulations run witho
   its own rate servo and they walk ~1.5 µs apart, retired by the pulls). A cold follower now engages
   ~22-24 s after the first Sync (it was 6-28 s on mbc's 5.4 ppm, earlier on a rate lock that came
   soon), a seeded one at ~12 s (was ~6 s).
+- **No gain picked by a mode (#258, v2.0.3).** The rate servo's P gain switched 0.8 → 0.1 at 5 µs/s:
+  followers reading −4.95 and −5.11 got words 3.6 ppm apart, up to 12 µs at the lock. The P term is
+  now one continuous function of the rate (`p_term_ppm`); PROD is only a reported mode and the spike
+  filter's. A sweep of 12 000 simulated pairs still has ~8 over 1 µs (worst ~2 µs): noise that grows
+  through the spike filter's MAD, no single decision. Making the filter's step escape continuous
+  and a gain with hysteresis were tried and gained nothing.
+- **Linux: a Sync before its Follow_Up is `net_linux::next_message`'s promise (#258).** The two PTP
+  ports are two kernel queues. A pair that arrived between the two reads came out Follow_Up first and
+  the sample was lost; that follower's windows then ended 125 ms after the other's for good.
+- **Parallel runs of `library_acceptance` with process ids equal modulo 1000 share a port pair**
+  (two grandmasters, or "Address already in use"): a fault of the measuring, not of the code.
 - **A Sync source is a PORT, not a clock id (#136, v1.27.4).** A Dante grandmaster sends every
   Sync and Follow_Up from its primary AND secondary port with the same `sourceUuid` and sequence
   id; only `sourcePortId` / the source IP differ, and the ports' stamps are ~470 µs apart. Pairing
