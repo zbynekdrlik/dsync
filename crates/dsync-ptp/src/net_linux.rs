@@ -65,6 +65,8 @@ impl PtpSocketFactory for KernelSockets {
 struct Joined {
     event: UdpSocket,
     general: UdpSocket,
+    /// dsync#258: a general message read while a Sync was still waiting ([`next_message`]).
+    held: Option<Received>,
     iface: String,
     ip: Ipv4Addr,
 }
@@ -79,9 +81,35 @@ fn open_pair<F: PtpSocketFactory>(factory: &mut F, iface: String, ip: Ipv4Addr) 
     Ok(Joined {
         event,
         general,
+        held: None,
         iface,
         ip,
     })
+}
+
+/// One received message: the bytes, their count, the kernel's receive stamp, the sender.
+type Received = (Vec<u8>, usize, SystemTime, Option<Ipv4Addr>);
+
+/// The next message of the two sockets.
+fn next_message<T>(
+    held: &mut Option<T>,
+    mut event: impl FnMut() -> Result<Option<T>>,
+    general: impl FnOnce() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if let Some(got) = event()? {
+        return Ok(Some(got));
+    }
+    if let Some(got) = held.take() {
+        return Ok(Some(got));
+    }
+    general()
+}
+
+/// Read one message from `sock`, `None` when nothing is queued.
+fn read_one(sock: &UdpSocket) -> Result<Option<Received>> {
+    let mut buf = [0u8; 2048];
+    Ok(net::recv_with_timestamp(sock, &mut buf)?
+        .map(|(size, ts, source_ip)| (buf[..size].to_vec(), size, ts, source_ip)))
 }
 
 /// Read and discard everything queued on `sock`.
@@ -162,28 +190,26 @@ impl<F: PtpSocketFactory> UdpPtpNetwork<F> {
 }
 
 impl<F: PtpSocketFactory> PtpNetwork for UdpPtpNetwork<F> {
-    fn recv_packet(&mut self) -> Result<Option<(Vec<u8>, usize, SystemTime, Option<Ipv4Addr>)>> {
-        let Some(joined) = self.joined.as_ref() else {
+    fn recv_packet(&mut self) -> Result<Option<Received>> {
+        let Some(joined) = self.joined.as_mut() else {
             return Ok(None);
         };
-        let mut buf = [0u8; 2048];
-
-        // Check Event Socket first, then General Socket
-        let received = match net::recv_with_timestamp(&joined.event, &mut buf)? {
-            Some(got) => Some(got),
-            None => net::recv_with_timestamp(&joined.general, &mut buf)?,
-        };
+        let received = next_message(
+            &mut joined.held,
+            || read_one(&joined.event),
+            || read_one(&joined.general),
+        )?;
         let joined_ip = joined.ip;
-        let Some((size, ts, source_ip)) = received else {
+        let Some((data, size, ts, source_ip)) = received else {
             return Ok(None);
         };
         // dsync#112: the grandmaster's time arrives on this join, so its address is the home a
         // re-join looks for. Nothing else moves it: the sockets bind INADDR_ANY:319/320, and a
         // stray datagram on a fallback join must not make that join the home.
-        if crate::ptp::is_time_message(&buf[..size]) {
+        if crate::ptp::is_time_message(&data) {
             self.home_ip = Some(joined_ip);
         }
-        Ok(Some((buf[..size].to_vec(), size, ts, source_ip)))
+        Ok(Some((data, size, ts, source_ip)))
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -493,6 +519,65 @@ mod tests {
         let mut net = joined(sockets).pinned_to(Some("eth0".to_string()));
         assert!(net.rejoin_at(dante).is_err());
         assert_eq!(net.interface(), Some(("eth0", ETH0)));
+    }
+
+    /// dsync#258 (`library_acceptance`, 9 of 85 runs lost a sample): a Sync and its Follow_Up both
+    /// arrive between the read of the event socket and the read of the general one. Handed out
+    /// first, the Follow_Up has no Sync to belong to and the sample is lost.
+    #[test]
+    fn a_pair_that_arrives_between_the_two_reads_comes_out_sync_first_258() {
+        use std::cell::RefCell;
+        let event = RefCell::new(VecDeque::new());
+        let mut held = None;
+        let mut next = |arrives: bool| {
+            next_message(
+                &mut held,
+                || Ok(event.borrow_mut().pop_front()),
+                || {
+                    Ok(arrives.then(|| {
+                        event.borrow_mut().push_back("sync");
+                        "follow_up"
+                    }))
+                },
+            )
+            .expect("no error")
+        };
+        assert_eq!(next(true), Some("sync"));
+        assert_eq!(next(false), Some("follow_up"));
+        assert_eq!(next(false), None);
+    }
+
+    /// dsync#258: the second look at the event socket fails: the message already read is not lost.
+    #[test]
+    fn a_failing_second_look_keeps_the_general_message_258() {
+        let mut held = None;
+        let mut looks = 0;
+        let failed = next_message(
+            &mut held,
+            || {
+                looks += 1;
+                match looks {
+                    1 => Ok(None),
+                    _ => Err(anyhow!("the interface went down")),
+                }
+            },
+            || Ok(Some("follow_up")),
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            next_message(&mut held, || Ok(None), || Ok(None)).expect("no error"),
+            Some("follow_up")
+        );
+    }
+
+    /// dsync#258: what was read before a clock step is from the old time: a reset drops it too.
+    #[test]
+    fn a_reset_drops_the_held_message_258() {
+        let mut net = joined(ScriptedSockets::default());
+        net.joined.as_mut().expect("joined").held =
+            Some((b"fup".to_vec(), 3, SystemTime::now(), None));
+        net.reset().expect("reset");
+        assert_eq!(net.recv_packet().expect("recv"), None);
     }
 
     #[test]

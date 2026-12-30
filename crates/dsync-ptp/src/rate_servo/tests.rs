@@ -197,3 +197,32 @@ fn the_word_deviation_is_the_average_of_the_last_two_words_off_the_integrator_14
     d.clear();
     assert_eq!(d.span_ppm(), 0.0);
 }
+
+/// dsync#258 (`library_acceptance`, followers 3.4 µs apart): one follower read -4.95 µs/s, the
+/// other -5.11, and the P gain's switch at 5 µs/s gave them words 3.6 ppm apart. A step of the
+/// rate moves the word by no more than the largest gain times that step, at every rate and
+/// whatever rate came before.
+#[test]
+fn the_word_is_continuous_in_the_rate_258() {
+    let word = |before: f64, rate: f64| {
+        let mut s = RateServo::<MonoNs>::new();
+        s.update_modes(before);
+        s.update_modes(rate);
+        s.word(rate, false, false).word_ppm
+    };
+    let step = 0.01;
+    for before in [0.0, 12.0, 40.0] {
+        for i in -30_000..30_000 {
+            let rate = f64::from(i) * step;
+            let moved = (word(before, rate + step) - word(before, rate)).abs();
+            assert!(
+                moved <= P_GAIN_ACQ * step + 1e-9,
+                "after {before}, at {rate} µs/s: the word moved {moved} ppm for {step}"
+            );
+        }
+    }
+    // Far from settled the servo still pulls hard, near it gently.
+    assert!(word(40.0, -40.0) > 25.0);
+    assert!((word(0.0, -2.0) - 2.0 * P_GAIN_PROD).abs() < 1e-9);
+    assert_eq!(word(40.0, -400.0), P_MAX_ACQ_PPM);
+}
