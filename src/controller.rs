@@ -741,7 +741,7 @@ where
     // ==========================================================================
     // P-term creates oscillation, drift baseline is learned from average correction
     // ==========================================================================
-    /// dsync#136: the rate servo's whole state (drift baseline, lock, gain modes, the rate
+    /// dsync#136: the rate servo's whole state (drift baseline, lock, modes, the rate
     /// measurement, the spike filter and the jitter estimator), shared with the in-process
     /// follower through `dsync_ptp::rate_servo`.
     rate: RateServo<crate::rate_servo::GmNs>,
@@ -2791,7 +2791,7 @@ where
         self.tick_drift_file();
     }
 
-    /// The frequency word for this window: the gains of the current mode, the integrator and the
+    /// The frequency word for this window: the P term, the integrator and the
     /// lock count (both only for a MEASURED window, dsync#142), then the phase lock and the
     /// clock write.
     fn finish_servo_window(
@@ -2801,7 +2801,7 @@ where
         phase_median_ns: Option<i64>,
         dt_secs: f64,
     ) {
-        // dsync#136: step 4 of the shared rate servo: the gains of the current mode, the
+        // dsync#136: step 4 of the shared rate servo: the P term, the
         // integrator and the lock count (dsync#146: held while the phase lock owns the word).
         let hold_lock = self.phase_lock_holds_rate_lock();
         let crate::rate_servo::ServoWord {

@@ -51,8 +51,9 @@ Drift rate (µs/s) = (offset_t - offset_t-1) / dt
 
 ### Three-Phase Control
 
-1. **ACQ (Acquisition)**: Fast convergence, aggressive gains
-2. **PROD (Production)**: Gentle stability, moderate gains
+1. **ACQ (Acquisition)**: rate not yet stable
+2. **PROD (Production)**: rate stable within 5 µs/s
+   (ACQ and PROD share one P term, continuous in the rate: gentle up to 5 µs/s, aggressive beyond)
 3. **NANO (Ultra-precise)**: Sub-microsecond stability, minimal corrections
 
 ## Accumulated Phase Error Tracking

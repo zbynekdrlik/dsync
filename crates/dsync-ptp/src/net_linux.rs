@@ -582,6 +582,24 @@ mod tests {
         );
     }
 
+    /// dsync#258: the network itself reads through [`next_message`]: a waiting Sync goes before the
+    /// message held back for it.
+    #[test]
+    fn the_network_hands_out_a_waiting_sync_before_the_held_message_258() {
+        let mut net = joined(ScriptedSockets::default());
+        let event = addrs(&net)[0];
+        let src = Some(Ipv4Addr::LOCALHOST);
+        net.joined.as_mut().expect("joined").held =
+            Some((b"fup".to_vec(), 3, SystemTime::now(), src));
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+        tx.send_to(b"sync", event).expect("send");
+        std::thread::sleep(Duration::from_millis(50));
+        let mut next = || net.recv_packet().expect("recv").map(|got| got.0);
+        assert_eq!(next().as_deref(), Some(&b"sync"[..]));
+        assert_eq!(next().as_deref(), Some(&b"fup"[..]));
+        assert_eq!(next(), None);
+    }
+
     /// dsync#258: what was read before a clock step is from the old time: a reset drops it too.
     #[test]
     fn a_reset_drops_the_held_message_258() {

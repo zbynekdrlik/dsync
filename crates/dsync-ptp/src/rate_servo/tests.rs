@@ -216,13 +216,13 @@ fn the_word_is_continuous_in_the_rate_258() {
             let rate = f64::from(i) * step;
             let moved = (word(before, rate + step) - word(before, rate)).abs();
             assert!(
-                moved <= P_GAIN_ACQ * step + 1e-9,
+                moved <= P_GAIN_FAST * step + 1e-9,
                 "after {before}, at {rate} µs/s: the word moved {moved} ppm for {step}"
             );
         }
     }
     // Far from settled the servo still pulls hard, near it gently.
     assert!(word(40.0, -40.0) > 25.0);
-    assert!((word(0.0, -2.0) - 2.0 * P_GAIN_PROD).abs() < 1e-9);
-    assert_eq!(word(40.0, -400.0), P_MAX_ACQ_PPM);
+    assert!((word(0.0, -2.0) - 2.0 * P_GAIN_STABLE).abs() < 1e-9);
+    assert_eq!(word(40.0, -400.0), P_MAX_PPM);
 }

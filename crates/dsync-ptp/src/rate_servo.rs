@@ -1,7 +1,7 @@
 //! The PTP RATE servo — the acquisition loop of the dsync service, shared with the in-process
-//! follower (dsync#136: EXTRACTED from `PtpController`, behaviour-preserving).
+//! follower (dsync#136).
 //!
-//! # The algorithm (unchanged from the service)
+//! # The algorithm
 //!
 //! PTPv1 timestamps of the audio network's grandmaster are device uptime, not UTC: the absolute offset between the local clock
 //! and the grandmaster is meaningless for the RATE. What matters is the offset's rate of change:
@@ -39,11 +39,11 @@ use log::{debug, info};
 use std::time::Instant;
 
 /// The P gain on the part of the rate beyond [`STABLE_RATE_US`]: aggressive, for a quick lock.
-pub const P_GAIN_ACQ: f64 = 0.8;
+pub const P_GAIN_FAST: f64 = 0.8;
 /// Limit to prevent wild swings.
-pub const P_MAX_ACQ_PPM: f64 = 200.0;
+pub const P_MAX_PPM: f64 = 200.0;
 /// The P gain on the rate up to [`STABLE_RATE_US`]: gentle.
-pub const P_GAIN_PROD: f64 = 0.1;
+pub const P_GAIN_STABLE: f64 = 0.1;
 /// A rate under 5 µs/s is stable: PROD mode, a window that counts toward the lock.
 pub const STABLE_RATE_US: f64 = 5.0;
 
@@ -80,9 +80,9 @@ pub const LOCK_STABLE_COUNT: usize = 5;
 /// 0.8 to 0.1 at 5 µs/s turned two followers' rates of -4.95 and -5.11 into words 3.6 ppm apart,
 /// and they were still µs apart at the lock.
 fn p_term_ppm(abs_rate: f64) -> f64 {
-    let gentle = P_GAIN_PROD * abs_rate.min(STABLE_RATE_US);
-    let aggressive = P_GAIN_ACQ * (abs_rate - STABLE_RATE_US).max(0.0);
-    (gentle + aggressive).min(P_MAX_ACQ_PPM)
+    let gentle = P_GAIN_STABLE * abs_rate.min(STABLE_RATE_US);
+    let aggressive = P_GAIN_FAST * (abs_rate - STABLE_RATE_US).max(0.0);
+    (gentle + aggressive).min(P_MAX_PPM)
 }
 
 /// A time stamp the servo can measure a window's span with.
@@ -135,7 +135,7 @@ pub struct OffsetMeasurement {
 pub struct ServoWord {
     /// Drift baseline + P term (ppm), clamped to ±[`DRIFT_MAX_PPM`].
     pub word_ppm: f64,
-    /// The gain mode's name: "NANO", "PROD" or "ACQ".
+    /// The mode's name: "NANO", "PROD" or "ACQ".
     pub phase_name: &'static str,
 }
 
@@ -322,10 +322,9 @@ impl<T: ServoTime> RateServo<T> {
         rate_ppm
     }
 
-    /// Step 3: the servo's gain mode after a MEASURED window (dsync#142: never moved by a
+    /// Step 3: the servo's mode after a MEASURED window (dsync#142: never moved by a
     /// window without a previous offset): NANO entry/exit while locked, then ACQ/PROD.
     pub fn update_modes(&mut self, rate_ppm: f64) {
-        // THREE-PHASE CONTROL: ACQ → PROD → NANO based on rate stability
         let abs_rate = rate_ppm.abs();
 
         // NANO mode transitions (from LOCK state only)
@@ -503,7 +502,7 @@ impl<T: ServoTime> RateServo<T> {
         self.last_offset_time = None;
     }
 
-    /// The mode name a window reports: NANO, LOCK, or the gain mode's name.
+    /// The mode name a window reports: NANO, LOCK, or the mode's name.
     pub fn status_name(&self, phase_name: &'static str) -> &'static str {
         if self.in_nano_mode {
             "NANO"
