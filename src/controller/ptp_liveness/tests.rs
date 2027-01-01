@@ -1578,12 +1578,14 @@ fn a_late_card_that_does_not_open_is_tried_again_at_the_next_look_260() {
     assert_eq!(c.ptp_liveness.joined_ip, Some(eth0().ip));
 }
 
-/// dsync#260: the loop itself looks.
+/// dsync#260: the loop itself looks, and a card taken when PTP is stale is not opened a second
+/// time by the #112 schedule in the same iteration (this network refuses its plain `rejoin`).
 #[test]
 fn the_loop_takes_a_late_card_260() {
     let count = Arc::new(AtomicU32::new(0));
     let (mut c, bridge) = joined_before_its_card(count.clone(), 0);
     c.ptp_liveness.late_card_look = Some((Instant::now() - ms(6_000), Some(bridge)));
+    c.last_ptp_packet = Instant::now() - Duration::from_secs(PTP_TIMEOUT_SECS + 5);
     CARD.set(Some(eth0().ip));
     c.process_loop_iteration().expect("an iteration");
     assert_eq!(count.load(Ordering::SeqCst), 1);
