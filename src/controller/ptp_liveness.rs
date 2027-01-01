@@ -130,6 +130,15 @@ pub(super) type NetsLookup = fn() -> Vec<(Ipv4Addr, u8)>;
 /// NIC on its subnet at most this often (an OS interface listing, and a re-join when found).
 pub(super) const GM_FOLLOW_LOOK_EVERY: Duration = Duration::from_secs(30);
 
+/// dsync#260: the address of the card the start-up choice takes now. Not on Windows: its service
+/// never waited for the network, and its choice also goes by the `gm_allowlist`.
+fn default_card() -> Option<Ipv4Addr> {
+    #[cfg(windows)]
+    return None;
+    #[cfg(not(windows))]
+    crate::net::default_interface().map(|(_, ip)| ip)
+}
+
 /// dsync#206: the clock alarm's reason while the receive path has not opened since the start.
 fn not_open_reason(why: &str) -> String {
     format!("the PTP receive path is not open (it could not be opened since the start): {why}")
@@ -377,8 +386,47 @@ where
         }
     }
 
-    /// dsync#260: an unpinned node's card whose address comes late.
-    pub(super) fn maybe_take_late_card(&mut self, _now: Instant) {}
+    /// dsync#260 — every loop iteration, on an UNPINNED node that has heard no PTP since its
+    /// start: look every [`PINNED_WAIT_RETRY`] which card the start-up choice would take now, and
+    /// re-join when that is another one than at the last look. dsync starts without waiting for
+    /// the network, so a bridge can have its address before the Dante card. The first look only
+    /// notes the choice. The #112 schedule runs beside it unchanged; a node that heard PTP once
+    /// has only that.
+    pub(super) fn maybe_take_late_card(&mut self, now: Instant) {
+        let live = &mut self.ptp_liveness;
+        if live.pinned.is_some() || live.rx.age_s(now).is_some() {
+            return;
+        }
+        let last = live.late_card_look;
+        if last.is_some_and(|(at, _)| now.saturating_duration_since(at) < PINNED_WAIT_RETRY) {
+            return;
+        }
+        let look = live.default_card_lookup.unwrap_or(default_card);
+        let card = look();
+        live.late_card_look = Some((now, card));
+        let Some((_, seen)) = last else {
+            return;
+        };
+        let Some(ip) = card.filter(|_| card != seen) else {
+            return;
+        };
+        info!("[NET] another network card has an address now ({ip}), and no PTP was heard yet -- re-joining");
+        let epoch_s = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        match self.network.rejoin(crate::traits::TrustedPtp::Silent) {
+            Ok(outcome) => {
+                self.ptp_liveness.not_open = None;
+                self.note_rejoined(&outcome, epoch_s);
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                warn!("[NET] the re-join failed: {text} -- the PTP re-join schedule goes on");
+                self.ptp_liveness.rejoin.record(epoch_s, Err(text.as_str()));
+            }
+        }
+    }
 
     /// A successful re-join (#112, #191): logged, recorded in `/status.rejoin`, the joined
     /// interface published, and the fallback socket joined again on it (#129).

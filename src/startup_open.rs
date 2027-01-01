@@ -54,14 +54,17 @@ pub fn open_unpinned<N>(
 pub fn wait_for_default<T>(
     mut look: impl FnMut() -> Result<T>,
     running: impl Fn() -> bool,
-    _waiting: impl FnMut(&str),
+    mut waiting: impl FnMut(&str),
     mut pause: impl FnMut(),
 ) -> Option<T> {
     loop {
         match look() {
             Ok(found) => return Some(found),
             Err(_) if !running() => return None,
-            Err(_) => pause(),
+            Err(e) => {
+                waiting(&format!("no network card has an IPv4 address yet ({e})"));
+                pause();
+            }
         }
     }
 }

@@ -2180,6 +2180,7 @@ where
 
         // #112: re-join the PTP multicast group while no allowed packet comes. Before the receive,
         // so a dead capture handle whose receive errors every iteration is still re-opened.
+        self.maybe_take_late_card(Instant::now());
         self.maybe_rejoin_ptp(Instant::now());
         // dsync#235: and re-send the membership on its period while PTP flows.
         self.maybe_refresh_membership(Instant::now());
