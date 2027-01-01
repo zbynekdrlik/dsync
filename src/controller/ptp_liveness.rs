@@ -391,8 +391,8 @@ where
     /// join that address when it is another one than at the last look (`rejoin_at`: a plain
     /// `rejoin` goes home, to the card where any grandmaster was heard, also a dropped one). dsync starts without waiting for
     /// the network, so a bridge can have its address before the Dante card. The first look only
-    /// notes the choice. The #112 schedule runs beside it unchanged; a node that heard PTP once
-    /// has only that.
+    /// notes the choice. The #112 schedule counts it as an attempt; a node that heard PTP once has
+    /// only that schedule.
     pub(super) fn maybe_take_late_card(&mut self, now: Instant) {
         let live = &mut self.ptp_liveness;
         if live.pinned.is_some() || live.rx.age_s(now).is_some() {
@@ -416,6 +416,8 @@ where
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        // One attempt of this silence: the #112 schedule does not open it again at once.
+        self.ptp_liveness.schedule.record_attempt(now);
         match self.network.rejoin_at(ip) {
             Ok(outcome) => {
                 self.ptp_liveness.not_open = None;

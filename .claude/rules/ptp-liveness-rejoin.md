@@ -38,7 +38,7 @@ offset `D` from its own NTP-stepped wall: 29.9.2026, −19.8 ms, every box stepp
 
 - **One join before PTP is stale (#260, v2.0.4):** an unpinned Linux node that has heard no allowed
   PTP since its start looks every 5 s whether the default card changed and joins that address
-  (`maybe_take_late_card`, `rejoin_at`). The schedule below runs beside it unchanged.
+  (`maybe_take_late_card`, `rejoin_at`). The schedule below counts it as an attempt.
 
 - **One definition of stale:** `PtpController::ptp_stale_at` = no ALLOWED PTP packet for more
   than `PTP_TIMEOUT_SECS` (10 s). An allowed PTP packet is a **time message** — `ptp::is_time_message`,
