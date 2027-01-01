@@ -42,6 +42,11 @@ NIC (VBAN leg) got its /32 before the rig NIC at boot and was first in `getifadd
   polled through `PinnedWait.waiting` on every look that did not open, so READY goes at 30 s
   with the NIC's state as the reason; the SAME gate then goes into the sync loop (READY once).
   A new startup wait before the loop must take the gate too, or it reopens this hole.
+- The unit names no network target (#260, v2.0.4): systemd's wait for the network can hang 120 s
+  while no name server is known (`networkd-wait-online --dns`), `network.target` on ifupdown's DHCP. So the
+  unpinned wait takes the gate too (`startup_open::wait_for_default`), the first NTP reading is
+  asked again for 10 s (`boot.rs`), and an unpinned node that never heard PTP re-joins when the
+  default card changes (`maybe_take_late_card`, Linux only). Do not put a network target back.
 - Pinned re-join (Linux `UdpPtpNetwork`, Npcap `select_pinned_device`): ONLY the pinned NIC — no
   home address, no resolver, no subnet rule — with a typed `net::PinnedInterfaceUnavailable`
   BEFORE closing anything. The controller (which knows the pin from `set_ptp_interface`) turns

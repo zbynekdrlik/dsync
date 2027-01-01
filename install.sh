@@ -121,7 +121,7 @@ cat <<EOF > /etc/systemd/system/dsync.service
 [Unit]
 Description=dsync PTP Time Sync Service v$BINARY_VERSION
 # dsync#260: no network target here. dsync waits for its card itself; the system's own wait for the
-# network can last two minutes (a name server that does not answer) and would hold the Dante clock.
+# network can last two minutes (no name server known) and would hold the Dante clock.
 
 [Service]
 # dsync#164: READY=1 only once the boot date is placed (bounded at 30 s inside dsync), so a unit

@@ -57,6 +57,16 @@ addresses, transports and credentials are not in this repository: they are in
   10 min.
 - **iemmixer journal needs `sudo -n journalctl`.** The unit is `dantesync`, at
   `/usr/local/bin/dantesync`.
+- **iemmixer's root is a read-only overlay (30.12.2026).** A swapped binary or unit is gone at the
+  next boot. After the swap run `sudo -n /usr/local/sbin/iem-root persist <each changed file>`, then
+  compare its sha256 with the one under `/media/root-ro/`. iemmixer's own
+  `scripts/gen3/install-dantesync.sh` does the same; the box needs iemmixer's OK each time.
+- **alex-nb's remoteos agent has no `FileHash`, so `remoteos-call put` fails there (1.1.2027).** Let
+  the PC fetch the release from GitHub into `C:\dsync-stage` and check the sha256 before the swap.
+- **A new binary does not change a box's unit.** 2.0.4 (#260) takes `After=` and
+  `Wants=network-online.target` out of the units that `install.sh` and `setup.sh` write; on a box
+  that is already installed the two lines are taken out by hand, then `systemctl daemon-reload`.
+  Needs 2.0.4 or newer on the box first: older ones give the boot date up at the first failed lookup.
 - **The direct `win-dsg` / `win-resolume-pp` / `linux-iem-gen3` servers may fail to connect while
   fleet lists them reachable.** Use `mcp__fleet__Call machine=<name>`. Keep each call short: three
   `Test-NetConnection`s in one call ran past 60 s, which is my script, not a dead box.
