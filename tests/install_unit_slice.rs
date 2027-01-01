@@ -33,3 +33,23 @@ fn both_linux_installers_put_dsync_in_the_dante_leg_slice_241() {
         assert_eq!(slices, [&"Slice=dleg.slice"], "{name}");
     }
 }
+
+/// dsync#260: a name server that does not answer held `network-online.target`, and dsync with it,
+/// for two minutes. dsync waits for its card itself, so its unit waits for no network target
+/// (`network.target` neither: ifupdown's `networking.service` stands before it and waits for DHCP).
+#[test]
+fn neither_linux_installer_makes_dsync_wait_for_the_network_260() {
+    for (name, script) in [
+        ("install.sh", include_str!("../install.sh")),
+        ("setup.sh", include_str!("../setup.sh")),
+    ] {
+        let script = script.replace("\r\n", "\n");
+        let unit = unit_section(&script, "[Unit]");
+        assert!(
+            unit.iter().any(|l| l.starts_with("Description=")),
+            "{name}: not the dsync unit: {unit:?}"
+        );
+        let waits: Vec<_> = unit.iter().filter(|l| l.contains("network")).collect();
+        assert!(waits.is_empty(), "{name}: {waits:?}");
+    }
+}

@@ -86,6 +86,8 @@ pub(in crate::controller) struct RestartState {
     /// how many times it was asked again.
     pub(in crate::controller) boot_retry_at: Option<Instant>,
     pub(in crate::controller) boot_retries: usize,
+    /// dsync#260: when the first boot reading was asked for (`boot::BOOT_ERROR_RETRY_FOR`).
+    pub(in crate::controller) boot_asked_at: Option<Instant>,
     /// dsync#164: how the boot reading decided the wall (`wall_placement`), once it did.
     pub(in crate::controller) boot_outcome: Option<&'static str>,
     /// dsync#134 review: the (anchor, engaged) the saved state was last judged on — a
@@ -125,6 +127,7 @@ impl RestartState {
             boot_retry_at: None,
             wall_placed_once: false,
             boot_retries: 0,
+            boot_asked_at: None,
             boot_outcome: None,
             last_saved: None,
             last_saved_at: None,

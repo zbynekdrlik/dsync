@@ -49,5 +49,22 @@ pub fn open_unpinned<N>(
     }
 }
 
+/// dsync#260 — an unpinned start without any IPv4 yet: look until the OS has a card (`Some`) or
+/// the service stops (`None`). `waiting` is called with the reason on every look that found none.
+pub fn wait_for_default<T>(
+    mut look: impl FnMut() -> Result<T>,
+    running: impl Fn() -> bool,
+    _waiting: impl FnMut(&str),
+    mut pause: impl FnMut(),
+) -> Option<T> {
+    loop {
+        match look() {
+            Ok(found) => return Some(found),
+            Err(_) if !running() => return None,
+            Err(_) => pause(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -1490,3 +1490,61 @@ fn a_listing_that_hangs_leaves_no_answer_about_another_card_243() {
     c.note_interface_choice(t0 + Duration::from_secs(30));
     assert!(c.ptp_liveness.choice_slow_warned);
 }
+
+thread_local! {
+    /// What the start-up choice takes now (dsync#260); a test changes it.
+    static CARD: std::cell::Cell<Option<Ipv4Addr>> = const { std::cell::Cell::new(None) };
+}
+
+/// An unpinned node joined on a bridge, before its Dante card had an address.
+fn joined_before_its_card(count: Arc<AtomicU32>) -> (TestController, Ipv4Addr) {
+    let bridge = Ipv4Addr::new(172, 17, 0, 1);
+    let (mut c, _st) = controller(counting_network(count));
+    c.set_ptp_interface(None, "docker0", bridge);
+    c.ptp_liveness.default_card_lookup = Some(|| CARD.get());
+    CARD.set(Some(bridge));
+    (c, bridge)
+}
+
+/// dsync#260: the address of an unpinned node's card comes while another card was joined: taken
+/// within seconds, not at the 30..300 s of the re-join schedule.
+#[test]
+fn an_unpinned_node_takes_its_card_when_the_address_comes_late_260() {
+    let count = Arc::new(AtomicU32::new(0));
+    let (mut c, _) = joined_before_its_card(count.clone());
+    let t0 = Instant::now();
+    let n = || count.load(Ordering::SeqCst);
+    c.maybe_take_late_card(t0);
+    c.maybe_take_late_card(t0 + ms(40_000));
+    assert_eq!(n(), 0, "the same choice: nothing to do");
+    CARD.set(Some(eth0().ip));
+    c.maybe_take_late_card(t0 + ms(44_999));
+    assert_eq!(n(), 0, "a look every 5 s");
+    c.maybe_take_late_card(t0 + ms(45_000));
+    assert_eq!(n(), 1, "the card is taken");
+    assert_eq!(c.ptp_liveness.joined_ip, Some(eth0().ip));
+    c.maybe_take_late_card(t0 + ms(50_000));
+    assert_eq!(n(), 1, "once");
+}
+
+/// dsync#260: a card that lost its address is no choice, and a node that heard PTP once or is
+/// pinned keeps its own rules (#112, #131).
+#[test]
+fn a_late_card_is_looked_for_only_before_the_first_ptp_and_unpinned_260() {
+    let count = Arc::new(AtomicU32::new(0));
+    let t0 = Instant::now();
+    let (mut c, _) = joined_before_its_card(count.clone());
+    c.maybe_take_late_card(t0);
+    CARD.set(None);
+    c.maybe_take_late_card(t0 + ms(5_000));
+    let (mut heard, _) = joined_before_its_card(count.clone());
+    heard.maybe_take_late_card(t0);
+    heard.note_allowed_ptp_packet(t0);
+    let (mut pinned, bridge) = joined_before_its_card(count.clone());
+    pinned.maybe_take_late_card(t0);
+    pinned.set_ptp_interface(Some("docker0".into()), "docker0", bridge);
+    CARD.set(Some(eth0().ip));
+    heard.maybe_take_late_card(t0 + ms(5_000));
+    pinned.maybe_take_late_card(t0 + ms(5_000));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}

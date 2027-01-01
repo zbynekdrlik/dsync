@@ -96,6 +96,12 @@ pub(super) struct PtpLiveness {
     /// dsync#243: how the rig addresses are listed (no container, VPN or link-local one); `None`
     /// = the OS (`rig_contract::local_rig_nets`). A test sets its own.
     pub(super) rig_nets_lookup: Option<NetsLookup>,
+    /// dsync#260: the last look for the card of an unpinned node that never heard PTP, and the
+    /// address the start-up choice took then.
+    pub(super) late_card_look: Option<(Instant, Option<Ipv4Addr>)>,
+    /// dsync#260: the start-up choice now; `None` = the OS (`net::default_interface`). A test
+    /// sets its own.
+    pub(super) default_card_lookup: Option<fn() -> Option<Ipv4Addr>>,
 }
 
 /// dsync#239 — a NIC a move heard nothing on: not tried again before `until`.
@@ -370,6 +376,9 @@ where
             status.rejoin = self.ptp_liveness.rejoin.clone();
         }
     }
+
+    /// dsync#260: an unpinned node's card whose address comes late.
+    pub(super) fn maybe_take_late_card(&mut self, _now: Instant) {}
 
     /// A successful re-join (#112, #191): logged, recorded in `/status.rejoin`, the joined
     /// interface published, and the fallback socket joined again on it (#129).

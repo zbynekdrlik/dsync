@@ -791,3 +791,51 @@ fn the_wall_is_placed_only_once_the_boot_date_is_decided_164() {
     first_windows(&mut c, fleet - RTC_BEHIND_MS * MS);
     assert_eq!(c.wall_placement(), Ok("on the fleet date line"));
 }
+
+/// dsync#260: without `network-online.target` the first lookup can come a moment before the name
+/// server is configured. Giving up there starts the node on its current wall, and the date steps
+/// later under programs that started on it (the case of #164).
+#[test]
+fn a_first_reading_that_fails_before_the_network_is_up_is_asked_again_260() {
+    let (mut c, tx) = booted(steps_once(250 * MS), false, None);
+    let spawned: Arc<std::sync::Mutex<Vec<Sender<BootNtpResult>>>> = Arc::default();
+    let s2 = spawned.clone();
+    c.set_boot_ntp_spawner(Box::new(move || {
+        let (t, r) = channel();
+        s2.lock().unwrap().push(t);
+        r
+    }));
+    let no_dns = || Err(BootNtpError::other("Temporary failure in name resolution"));
+    tx.send(no_dns()).expect("send");
+    for n in 0..3 {
+        c.service_boot_ntp();
+        assert!(c.boot_ntp_pending(), "failure {n}: asked again");
+        assert!(c.wall_placement().is_err(), "READY waits for the date");
+        assert_eq!(spawned.lock().unwrap().len(), n, "not at once");
+        c.date_sync.restart.boot_retry_at = Some(Instant::now() - Duration::from_millis(1));
+        c.service_boot_ntp();
+        assert_eq!(spawned.lock().unwrap().len(), n + 1);
+        let answer = if n < 2 {
+            no_dns()
+        } else {
+            Ok(one_offset(250_000, 1))
+        };
+        spawned.lock().unwrap()[n].send(answer).expect("send");
+    }
+    c.service_boot_ntp();
+    assert!(!c.boot_ntp_pending());
+    assert_eq!(c.wall_placement(), Ok("boot date set"));
+}
+
+/// dsync#260: a name server that never answers costs no more than before: a failure after the
+/// first 10 s is final (a lookup that itself takes that long is not repeated).
+#[test]
+fn a_first_reading_that_fails_late_is_final_260() {
+    let (mut c, tx) = booted(MockSystemClock::new(), false, None);
+    c.set_boot_ntp_spawner(Box::new(|| channel().1));
+    c.date_sync.restart.boot_asked_at = Some(Instant::now() - Duration::from_secs(10));
+    tx.send(Err(BootNtpError::other("timeout"))).expect("send");
+    c.service_boot_ntp();
+    assert!(!c.boot_ntp_pending());
+    assert!(c.wall_placement().is_ok(), "on its current wall");
+}
