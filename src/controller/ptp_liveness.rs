@@ -96,6 +96,12 @@ pub(super) struct PtpLiveness {
     /// dsync#243: how the rig addresses are listed (no container, VPN or link-local one); `None`
     /// = the OS (`rig_contract::local_rig_nets`). A test sets its own.
     pub(super) rig_nets_lookup: Option<NetsLookup>,
+    /// dsync#260: the last look for the card of an unpinned node that never heard PTP, and the
+    /// address the start-up choice took then.
+    pub(super) late_card_look: Option<(Instant, Option<Ipv4Addr>)>,
+    /// dsync#260: the start-up choice now; `None` = the OS (`net::default_interface`). A test
+    /// sets its own.
+    pub(super) default_card_lookup: Option<fn() -> Option<Ipv4Addr>>,
 }
 
 /// dsync#239 — a NIC a move heard nothing on: not tried again before `until`.
@@ -123,6 +129,15 @@ pub(super) type NetsLookup = fn() -> Vec<(Ipv4Addr, u8)>;
 /// dsync#239 — while an unpinned node's grandmaster is off the joined NIC's subnet, look for a
 /// NIC on its subnet at most this often (an OS interface listing, and a re-join when found).
 pub(super) const GM_FOLLOW_LOOK_EVERY: Duration = Duration::from_secs(30);
+
+/// dsync#260: the address of the card the start-up choice takes now. Not on Windows: its service
+/// never waited for the network, and its choice also goes by the `gm_allowlist`.
+fn default_card() -> Option<Ipv4Addr> {
+    #[cfg(windows)]
+    return None;
+    #[cfg(not(windows))]
+    crate::net::default_interface().map(|(_, ip)| ip)
+}
 
 /// dsync#206: the clock alarm's reason while the receive path has not opened since the start.
 fn not_open_reason(why: &str) -> String {
@@ -368,6 +383,62 @@ where
         // Publish the attempt at once (a watchdog sees it without waiting for the 10 s tick).
         if let Ok(mut status) = self.status_shared.write() {
             status.rejoin = self.ptp_liveness.rejoin.clone();
+        }
+    }
+
+    /// dsync#260 — every loop iteration, on an UNPINNED node that has heard no PTP since its
+    /// start: look every [`PINNED_WAIT_RETRY`] which card the start-up choice would take now, and
+    /// join that address when it is another one than at the last look (`rejoin_at`: a plain
+    /// `rejoin` goes home, to the card where any grandmaster was heard, also a dropped one). dsync starts without waiting for
+    /// the network, so a bridge can have its address before the Dante card. The first look only
+    /// notes the choice. The #112 schedule counts it as an attempt; a node that heard PTP once has
+    /// only that schedule.
+    pub(super) fn maybe_take_late_card(&mut self, now: Instant) {
+        let live = &mut self.ptp_liveness;
+        if live.pinned.is_some() || live.rx.age_s(now).is_some() {
+            return;
+        }
+        let last = live.late_card_look;
+        if last.is_some_and(|(at, _)| now.saturating_duration_since(at) < PINNED_WAIT_RETRY) {
+            return;
+        }
+        let look = live.default_card_lookup.unwrap_or(default_card);
+        let card = look();
+        live.late_card_look = Some((now, card));
+        let Some((_, seen)) = last else {
+            return;
+        };
+        let Some(ip) = card.filter(|_| card != seen) else {
+            return;
+        };
+        info!("[NET] another network card has an address now ({ip}), and no PTP was heard yet -- re-joining");
+        let epoch_s = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        // One attempt of this silence: the #112 schedule does not open it again at once.
+        self.ptp_liveness.schedule.record_attempt(now);
+        match self.network.rejoin_at(ip) {
+            Ok(outcome) => {
+                self.ptp_liveness.not_open = None;
+                self.note_rejoined(&outcome, epoch_s);
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                warn!(
+                    "[NET] joining PTP on {ip} failed: {text} -- next look in {}s",
+                    PINNED_WAIT_RETRY.as_secs()
+                );
+                // Not taken: the next look finds it again.
+                self.ptp_liveness.late_card_look = Some((now, seen));
+                if self.ptp_liveness.not_open.is_some() {
+                    self.ptp_liveness.not_open = Some(not_open_reason(&text));
+                }
+                self.ptp_liveness.rejoin.record(epoch_s, Err(text.as_str()));
+                if let Ok(mut status) = self.status_shared.write() {
+                    status.rejoin = self.ptp_liveness.rejoin.clone();
+                }
+            }
         }
     }
 

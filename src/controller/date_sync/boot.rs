@@ -71,6 +71,13 @@ pub(in crate::controller) const BOOT_NTP_WAIT: Duration = Duration::from_secs(60
 pub(in crate::controller) const BOOT_UNSYNC_RETRY: Duration = Duration::from_secs(5);
 pub(in crate::controller) const BOOT_UNSYNC_RETRIES: usize = 12;
 
+/// dsync#260: a boot reading that fails this early after the first was asked for is asked again
+/// every [`BOOT_ERROR_RETRY`]: dsync starts without waiting for the network, so the first lookup
+/// can come before the name server is configured. Later, a failure is final: a lookup that itself
+/// takes this long (a name server that does not answer) is not repeated.
+pub(in crate::controller) const BOOT_ERROR_RETRY_FOR: Duration = Duration::from_secs(10);
+pub(in crate::controller) const BOOT_ERROR_RETRY: Duration = Duration::from_secs(1);
+
 pub(in crate::controller) const BOOT_READING_REUSE: Duration = Duration::from_secs(120);
 
 /// The boot reading still on its way.
@@ -96,6 +103,10 @@ where
 {
     /// `main`: the boot NTP reading will arrive on `rx` (the PTP loop starts at once).
     pub fn start_boot_ntp(&mut self, rx: Receiver<BootNtpResult>) {
+        self.date_sync
+            .restart
+            .boot_asked_at
+            .get_or_insert_with(Instant::now);
         self.date_sync.restart.boot_ntp = Some(BootNtpWait {
             rx,
             since: Instant::now(),
@@ -115,7 +126,8 @@ where
     /// Every loop iteration: apply the boot NTP reading once it has arrived; give up waiting after
     /// [`BOOT_NTP_WAIT`].
     pub fn service_boot_ntp(&mut self) {
-        // dsync#134 re-review: a reading refused by an unsynchronized master, asked again.
+        // dsync#134 re-review: a reading refused by an unsynchronized master, or an early failure
+        // (dsync#260), asked again.
         if let Some(at) = self.date_sync.restart.boot_retry_at {
             if self.on_fleet_date_line() {
                 info!("[NTP] boot reading not asked again: this node is on the fleet date line");
@@ -132,9 +144,11 @@ where
         let Some(wait) = self.date_sync.restart.boot_ntp.as_ref() else {
             return;
         };
+        let waited = wait.since.elapsed();
         let result = match wait.rx.try_recv() {
+            Ok(Err(e)) if self.boot_error_asked_again(&e) => return,
             Ok(r) => r,
-            Err(TryRecvError::Empty) if wait.since.elapsed() < BOOT_NTP_WAIT => return,
+            Err(TryRecvError::Empty) if waited < BOOT_NTP_WAIT => return,
             Err(TryRecvError::Empty) => Err(BootNtpError::other(format!(
                 "no boot NTP reading within {} s",
                 BOOT_NTP_WAIT.as_secs()
@@ -143,7 +157,6 @@ where
                 Err(BootNtpError::other("the boot NTP thread ended"))
             }
         };
-        let waited = wait.since.elapsed();
         self.date_sync.restart.boot_ntp = None;
         // Review of PR 135: the reading is applied in this iteration, so the loop's periodic NTP
         // check (allowed again from here) never repeats the burst at once.
@@ -152,6 +165,26 @@ where
             waited.as_secs_f64()
         );
         self.apply_boot_ntp(result);
+    }
+
+    /// dsync#260: the boot reading failed within [`BOOT_ERROR_RETRY_FOR`]: schedule another one
+    /// (true). An "unsynchronized" answer has its own budget (`apply_boot_ntp`).
+    fn boot_error_asked_again(&mut self, e: &BootNtpError) -> bool {
+        let restart = &mut self.date_sync.restart;
+        let early = restart
+            .boot_asked_at
+            .is_some_and(|at| at.elapsed() < BOOT_ERROR_RETRY_FOR);
+        if e.server_unsynchronized || !early || restart.boot_ntp_spawner.is_none() {
+            return false;
+        }
+        info!(
+            "[NTP] boot reading failed: {} — asking again in {} s (the network may not be up yet)",
+            e,
+            BOOT_ERROR_RETRY.as_secs()
+        );
+        restart.boot_ntp = None;
+        restart.boot_retry_at = Some(Instant::now() + BOOT_ERROR_RETRY);
+        true
     }
 
     /// The boot NTP reading: the boot step by the start-up rules (the module doc). `run_ntp_sync`

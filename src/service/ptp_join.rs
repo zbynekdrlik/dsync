@@ -9,7 +9,7 @@ use log::{info, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dsync::config::file::ConfigState;
 use dsync::config::SystemConfig;
@@ -178,17 +178,27 @@ pub(crate) fn join_ptp_network(
              joining the first IPv4 interface in listing order — set system.interface to the \
              PTP NIC (dsync#131)"
         );
-        let (iface_name, iface_ip) = loop {
-            match net::get_default_interface() {
-                Ok(res) => break res,
-                Err(e) => {
-                    if !running.load(Ordering::SeqCst) {
-                        return Ok(None);
-                    }
-                    warn!("Waiting for network interface... ({})", e);
-                    thread::sleep(Duration::from_secs(5));
+        let looks = std::cell::Cell::new(0u32);
+        let found = dsync::startup_open::wait_for_default(
+            || match net::default_interface() {
+                Some(found) => Ok(found),
+                // Every 30th look with the list of the cards, for the log.
+                None if looks.get() % 30 == 0 => net::get_default_interface(),
+                None => Err(anyhow::anyhow!("still waiting")),
+            },
+            || running.load(Ordering::SeqCst),
+            |why| {
+                if looks.get() % 30 == 0 {
+                    warn!("[NET] {why} -- looking every second");
                 }
-            }
+                looks.set(looks.get() + 1);
+                // dsync#193: READY is due at the bound even while there is no card.
+                poll_ready(ready_gate, Err(why), "waiting for a network card");
+            },
+            || thread::sleep(dsync::pinned_wait::LOOK_EVERY),
+        );
+        let Some((iface_name, iface_ip)) = found else {
+            return Ok(None);
         };
         // dsync#206: a failed open at boot (the Npcap device list lags the adapters) never ends
         // the loop.

@@ -32,16 +32,7 @@ fn iface_id(iface: &if_addrs::Interface) -> &str {
 /// The name is [`iface_id`]: the interface name on Linux, the adapter GUID on Windows.
 pub fn get_default_interface() -> Result<(String, Ipv4Addr)> {
     let ifaces = if_addrs::get_if_addrs()?;
-    let candidates: Vec<(String, Ipv4Addr)> = ifaces
-        .iter()
-        .filter_map(|iface| match iface.addr.ip() {
-            IpAddr::V4(ip) => Some((iface_id(iface).to_string(), ip)),
-            _ => None,
-        })
-        .collect();
-    if let Some(found) =
-        pick_default_interface(&candidates, &wireless_adapter_ids(), is_ip_bindable)
-    {
+    if let Some(found) = default_among(&ifaces) {
         return Ok(found);
     }
 
@@ -52,6 +43,22 @@ pub fn get_default_interface() -> Result<(String, Ipv4Addr)> {
     }
 
     Err(anyhow!("No suitable IPv4 interface found"))
+}
+
+/// [`get_default_interface`] without its diagnostics, for a look that is repeated (dsync#260).
+pub fn default_interface() -> Option<(String, Ipv4Addr)> {
+    default_among(&if_addrs::get_if_addrs().ok()?)
+}
+
+fn default_among(ifaces: &[if_addrs::Interface]) -> Option<(String, Ipv4Addr)> {
+    let candidates: Vec<(String, Ipv4Addr)> = ifaces
+        .iter()
+        .filter_map(|iface| match iface.addr.ip() {
+            IpAddr::V4(ip) => Some((iface_id(iface).to_string(), ip)),
+            _ => None,
+        })
+        .collect();
+    pick_default_interface(&candidates, &wireless_adapter_ids(), is_ip_bindable)
 }
 
 /// dsync#230 — the default interface among `ifaces` (pure): the first bindable non-loopback

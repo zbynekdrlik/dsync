@@ -36,3 +36,39 @@ fn a_device_missing_at_boot_starts_unopened_and_names_it_never_ends_the_loop_206
         "{why}"
     );
 }
+
+/// dsync#260: with no network target before it, dsync can start long before any card has an
+/// address (a pulled cable). Each look must reach systemd's bounded READY (#193), or the unit's
+/// 120 s start limit ends dsync and holds everything ordered after it.
+#[test]
+fn a_start_without_any_address_reports_every_look_and_takes_the_first_card_260() {
+    let (mut looks, mut pauses) = (0, 0);
+    let mut reasons = Vec::new();
+    let found = wait_for_default(
+        || {
+            looks += 1;
+            if looks < 4 {
+                Err(anyhow::anyhow!("No suitable IPv4 interface found"))
+            } else {
+                Ok("eth0")
+            }
+        },
+        || true,
+        |why| reasons.push(why.to_string()),
+        || pauses += 1,
+    );
+    assert_eq!((found, pauses), (Some("eth0"), 3));
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(reasons[0].contains("no network card has an IPv4 address yet"));
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_an_address_260() {
+    let found: Option<()> = wait_for_default(
+        || Err(anyhow::anyhow!("none")),
+        || false,
+        |_| {},
+        || panic!("no pause after a stop"),
+    );
+    assert!(found.is_none());
+}
