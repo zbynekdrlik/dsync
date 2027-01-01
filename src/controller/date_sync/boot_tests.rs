@@ -827,8 +827,9 @@ fn a_first_reading_that_fails_before_the_network_is_up_is_asked_again_260() {
     assert_eq!(c.wall_placement(), Ok("boot date set"));
 }
 
-/// dsync#260: a name server that never answers costs no more than before: a failure after the
-/// first 10 s is final (a lookup that itself takes that long is not repeated).
+/// dsync#260: a failure after the first 10 s is final. A name server that never answers costs no
+/// more than before (its lookup takes longer than that); a lookup refused at once holds READY for
+/// those 10 s.
 #[test]
 fn a_first_reading_that_fails_late_is_final_260() {
     let (mut c, tx) = booted(MockSystemClock::new(), false, None);

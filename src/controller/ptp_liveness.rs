@@ -388,7 +388,8 @@ where
 
     /// dsync#260 — every loop iteration, on an UNPINNED node that has heard no PTP since its
     /// start: look every [`PINNED_WAIT_RETRY`] which card the start-up choice would take now, and
-    /// re-join when that is another one than at the last look. dsync starts without waiting for
+    /// join that address when it is another one than at the last look (`rejoin_at`: a plain
+    /// `rejoin` goes home, to the card where any grandmaster was heard, also a dropped one). dsync starts without waiting for
     /// the network, so a bridge can have its address before the Dante card. The first look only
     /// notes the choice. The #112 schedule runs beside it unchanged; a node that heard PTP once
     /// has only that.
@@ -415,15 +416,26 @@ where
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        match self.network.rejoin(crate::traits::TrustedPtp::Silent) {
+        match self.network.rejoin_at(ip) {
             Ok(outcome) => {
                 self.ptp_liveness.not_open = None;
                 self.note_rejoined(&outcome, epoch_s);
             }
             Err(e) => {
                 let text = format!("{e:#}");
-                warn!("[NET] the re-join failed: {text} -- the PTP re-join schedule goes on");
+                warn!(
+                    "[NET] joining PTP on {ip} failed: {text} -- next look in {}s",
+                    PINNED_WAIT_RETRY.as_secs()
+                );
+                // Not taken: the next look finds it again.
+                self.ptp_liveness.late_card_look = Some((now, seen));
+                if self.ptp_liveness.not_open.is_some() {
+                    self.ptp_liveness.not_open = Some(not_open_reason(&text));
+                }
                 self.ptp_liveness.rejoin.record(epoch_s, Err(text.as_str()));
+                if let Ok(mut status) = self.status_shared.write() {
+                    status.rejoin = self.ptp_liveness.rejoin.clone();
+                }
             }
         }
     }

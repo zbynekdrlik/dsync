@@ -126,7 +126,8 @@ where
     /// Every loop iteration: apply the boot NTP reading once it has arrived; give up waiting after
     /// [`BOOT_NTP_WAIT`].
     pub fn service_boot_ntp(&mut self) {
-        // dsync#134 re-review: a reading refused by an unsynchronized master, asked again.
+        // dsync#134 re-review: a reading refused by an unsynchronized master, or an early failure
+        // (dsync#260), asked again.
         if let Some(at) = self.date_sync.restart.boot_retry_at {
             if self.on_fleet_date_line() {
                 info!("[NTP] boot reading not asked again: this node is on the fleet date line");
