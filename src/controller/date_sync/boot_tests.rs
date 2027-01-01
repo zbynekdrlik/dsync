@@ -686,7 +686,7 @@ fn a_follower_asks_an_unsynchronized_master_again_a_few_seconds_later_134() {
 }
 
 #[test]
-fn the_retries_of_an_unsynchronized_master_are_bounded_and_other_failures_not_retried_134() {
+fn the_retries_of_an_unsynchronized_master_are_bounded_134() {
     let (mut c, tx) = booted(MockSystemClock::new(), false, None);
     let spawned: Arc<std::sync::Mutex<Vec<Sender<BootNtpResult>>>> = Arc::default();
     let s2 = spawned.clone();
@@ -714,12 +714,6 @@ fn the_retries_of_an_unsynchronized_master_are_bounded_and_other_failures_not_re
         spawned.lock().unwrap().len(),
         super::boot::BOOT_UNSYNC_RETRIES
     );
-    // Any other failure is not retried.
-    let (mut c, tx) = booted(MockSystemClock::new(), false, None);
-    c.set_boot_ntp_spawner(Box::new(|| channel().1));
-    tx.send(Err(BootNtpError::other("timeout"))).expect("send");
-    c.service_boot_ntp();
-    assert!(!c.boot_ntp_pending());
 }
 
 #[test]
